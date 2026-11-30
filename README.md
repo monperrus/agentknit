@@ -938,7 +938,12 @@ extra headers, and body fields forced on every request (`params` and
 `model_params.<model>`, e.g. Kimi `k3` only accepts `temperature = 1`). The
 key comes from the entry's sources in order (keyring, env, JSON file,
 command), unless the schema sets `keyring_service`+`keyring_username` or
-`key_env` explicitly, which still win. The entry id is recorded in the
+`key_env` explicitly, which still win. As in inference-db, a `command` is
+always run (one that `/bin/sh -n` cannot parse makes loading the entry fail,
+naming it); a `described` source is words only, never run, and its
+description appears in the "no key found" error, as do a failing command's
+exit code and last stderr line; an `oauth` source is not fetched by agentknit;
+an unknown source kind is an error naming the entry. The entry id is recorded in the
 session's `auth`, so a resume uses it again.
 
 ## rtk Integration (optional token savings)

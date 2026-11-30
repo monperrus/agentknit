@@ -210,3 +210,60 @@ def test_openrouter_entry_keeps_rotation(db: Path, monkeypatch: pytest.MonkeyPat
 
 def test_entry_url_without_query() -> None:
     assert inference_db.entry_url({"url": "https://x.example/v1/"}) == "https://x.example/v1"
+
+
+# Key source semantics shared with inference-db: a `command` is always run, a
+# `described` source is words only, and a broken source fails loudly.
+
+def test_command_with_command_substitution_runs(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    entry = {"id": "cs", "key": [{"source": "command",
+                                  "command": f"touch {marker}; echo $(printf 'from-%s' cmd)"}]}
+    assert inference_db.resolve_key(entry) == "from-cmd"
+    assert marker.exists()
+
+
+def test_described_is_no_key_and_never_run(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    entry = {"id": "wrapped", "key": [{"source": "described",
+                                       "description": f"minted by `touch {marker}` in a wrapper"}]}
+    with pytest.raises(AuthenticationError, match="no key found") as e:
+        inference_db.resolve_key(entry)
+    assert "minted by" in str(e.value)
+    assert not marker.exists()
+
+
+def test_described_falls_through_to_later_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENTKNIT_TEST_LATER", "later")
+    entry = {"id": "w", "key": [{"source": "described", "description": "words"},
+                                {"source": "env", "var": "AGENTKNIT_TEST_LATER"}]}
+    assert inference_db.resolve_key(entry) == "later"
+
+
+def test_unparsable_command_raises_naming_endpoint(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    entry = {"id": "broken-ep", "key": [{"source": "env", "var": "AGENTKNIT_TEST_UNSET"},
+                                        {"source": "command",
+                                         "command": f"touch {marker} (JWT minting section"}]}
+    with pytest.raises(AgentSpecInvalidError, match="broken-ep") as e:
+        inference_db.resolve_key(entry)
+    assert "/bin/sh" in str(e.value)
+    assert not marker.exists()
+
+
+def test_unparsable_command_fails_at_load(db: Path) -> None:
+    db.write_text(db.read_text() + '\n[[endpoints.free.key]]\nsource = "command"\ncommand = "x ("\n')
+    with pytest.raises(AgentSpecInvalidError, match="'free'"):
+        load_specification("m", inference_db="free")
+
+
+def test_unknown_source_kind_raises_naming_endpoint() -> None:
+    entry = {"id": "odd-ep", "key": [{"source": "carrier-pigeon"}]}
+    with pytest.raises(AgentSpecInvalidError, match="odd-ep.*carrier-pigeon"):
+        inference_db.resolve_key(entry)
+
+
+def test_failing_command_reports_reason() -> None:
+    entry = {"id": "f", "key": [{"source": "command", "command": "echo nope >&2; exit 3"}]}
+    with pytest.raises(AuthenticationError, match="exit 3: nope"):
+        inference_db.resolve_key(entry)

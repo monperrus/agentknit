@@ -10,7 +10,11 @@ only, so agentknit gains no dependency.
 A schema opts in with ``"inference_db": "<entry id>"`` (or ``--inference-db``
 on the CLI); :func:`apply_entry` then fills ``endpoint``, ``auth_header``,
 ``extra_headers`` and ``request_params``, merges the entry's ``options``,
-and :func:`resolve_key` walks the entry's key sources.
+and :func:`resolve_key` walks the entry's key sources.  Key sources follow
+inference-db's semantics: a ``command`` is always run (one ``/bin/sh -n``
+cannot parse is rejected when the entry is loaded), a ``described`` source is
+words only and never run, and an unknown source kind is an error naming the
+entry.
 """
 
 from __future__ import annotations
@@ -48,6 +52,7 @@ def load_entry(entry_id: str, path: Path | None = None) -> dict[str, Any]:
         raise AgentSpecInvalidError(f"inference-db {path} has no entry {entry_id!r}")
     entry = dict(endpoints[entry_id])
     entry["id"] = entry_id
+    check_key_sources(entry)
     return entry
 
 
@@ -115,7 +120,79 @@ def _json_field(data: Any, dotted: str) -> Any:
     return data
 
 
+# Key source kinds as inference-db defines them.  ``oauth`` (a refreshable
+# token file) is one agentknit does not fetch itself: like ``described``,
+# ``unknown`` and ``none`` it yields no key here.  Any other kind, including
+# inference-db's rejected plaintext kinds, is a broken entry.
+KEY_SOURCES = {"keyring", "env", "file", "oauth", "command", "described", "none", "unknown"}
+COMMAND_TIMEOUT = 60.0
+
+
+def _shell_syntax_error(cmd: str) -> str | None:
+    """Why ``/bin/sh -n`` cannot parse *cmd*, or None when it can (nothing is run)."""
+    r = subprocess.run(["/bin/sh", "-n", "-c", cmd], capture_output=True, text=True,
+                       check=False, timeout=10)
+    if r.returncode == 0:
+        return None
+    return _last_line(r.stderr) or f"exit {r.returncode}"
+
+
+def _last_line(text: str | bytes | None) -> str:
+    if isinstance(text, bytes):
+        text = text.decode(errors="replace")
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def check_key_sources(entry: dict[str, Any]) -> None:
+    """Raise :class:`AgentSpecInvalidError` naming the entry if a key source is broken.
+
+    Broken means an unknown source kind, or a ``command`` that ``/bin/sh -n``
+    cannot parse (e.g. prose such as ``~/bin/x (JWT minting section)``, which
+    belongs in a ``described`` source).  Same rule as inference-db's validate.
+    """
+    for i, source in enumerate(entry.get("key") or []):
+        kind = source.get("source")
+        if kind not in KEY_SOURCES:
+            raise AgentSpecInvalidError(
+                f"inference-db entry {entry['id']!r}: key[{i}] has unknown source {kind!r}")
+        if kind == "command":
+            cmd = source.get("command")
+            if not (isinstance(cmd, str) and cmd.strip()):
+                raise AgentSpecInvalidError(
+                    f"inference-db entry {entry['id']!r}: key[{i}] (command) needs a non-empty command")
+            why = _shell_syntax_error(cmd)
+            if why:
+                raise AgentSpecInvalidError(
+                    f"inference-db entry {entry['id']!r}: key[{i}] (command) is not valid /bin/sh, "
+                    f"so it can never run ({why}); a key described in words is "
+                    'source = "described" with description = "..."')
+
+
+def _run_key_command(cmd: str) -> str:
+    """Run *cmd* for the key on stdout; raise RuntimeError with the failure reason.
+
+    The reason holds the exit code (or the timeout) and the last stderr line,
+    never stdout, which may hold a key.
+    """
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, check=False,
+                           timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        reason, err = f"timeout after {COMMAND_TIMEOUT:g} s", _last_line(e.stderr)
+    else:
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+        reason = f"exit {r.returncode}" if r.returncode else "empty stdout"
+        err = _last_line(r.stderr)
+    raise RuntimeError(f"{reason}: {err}" if err else reason)
+
+
 def _resolve_source(source: dict[str, Any]) -> str | None:
+    """Return the key from one (already checked) source, None when it has none.
+
+    A source that fails for a reason worth reporting raises RuntimeError.
+    """
     kind = source.get("source")
     if kind == "env":
         return os.environ.get(str(source["var"])) or None
@@ -133,22 +210,36 @@ def _resolve_source(source: dict[str, Any]) -> str | None:
         val = _json_field(json.loads(p.read_text()), str(source["field"]))
         return val if isinstance(val, str) and val else None
     if kind == "command":
-        cmd = str(source["command"])
-        if "(" in cmd:  # descriptive pointer, not runnable
-            return None
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, check=False)
-        return (r.stdout.strip() or None) if r.returncode == 0 else None
-    return None  # none / unknown; plaintext sources are never read
+        return _run_key_command(str(source["command"]))
+    if kind == "described":
+        raise RuntimeError(f"not fetchable by agentknit: {source.get('description', '')}")
+    if kind == "oauth":
+        raise RuntimeError("not fetchable by agentknit (use inference-db)")
+    return None  # unknown
 
 
 def resolve_key(entry: dict[str, Any]) -> str:
-    """Return the first key found among the entry's sources, in order."""
+    """Return the first key found among the entry's sources, in order.
+
+    A ``command`` is always run.  ``described`` (words, never executed) and
+    ``oauth`` give no key; their description or reason, like a failing
+    command's exit code and last stderr line, appears in the "no key found"
+    message.  A broken source raises :class:`AgentSpecInvalidError` first (see
+    :func:`check_key_sources`).
+    """
+    check_key_sources(entry)
     sources = entry.get("key") or []
+    errors: list[str] = []
     for source in sources:
         if source.get("source") == "none":
             return ""
-        val = _resolve_source(source)
+        try:
+            val = _resolve_source(source)
+        except RuntimeError as e:
+            val = None
+            errors.append(f"{source.get('source')}: {e}")
         if val:
             return val
     tried = ", ".join(str(s.get("source")) for s in sources) or "none declared"
-    raise AuthenticationError(f"inference-db entry {entry['id']!r}: no key found ({tried})")
+    detail = f"; {'; '.join(errors)}" if errors else ""
+    raise AuthenticationError(f"inference-db entry {entry['id']!r}: no key found ({tried}){detail}")

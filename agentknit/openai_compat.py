@@ -22,6 +22,7 @@ import datetime as _dt
 import json
 import os
 import re
+import socket
 import subprocess
 import time
 import urllib.parse
@@ -33,7 +34,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-from .exceptions import RateLimitError
+from .exceptions import CompletionTimeoutError, RateLimitError
 
 # Zhipu (Z.ai / BigModel) endpoints never send Retry-After or X-RateLimit-*
 # headers on a 429. Instead the reset timestamp is embedded in the JSON body:
@@ -116,36 +117,142 @@ class StreamStallError(httpx.ReadTimeout):
         self.received = received
 
 
+class _Deadline:
+    """Wall-clock budget for one model completion.
+
+    ``command_timeout`` bounds a ``run://`` subprocess; the same field bounds
+    an HTTP completion, which otherwise has no total bound at all: httpx's
+    ``timeout`` is per socket read, and the stall watchdog only fires on
+    silence, so a response that keeps trickling SSE lines holds the turn open
+    indefinitely. Announced provider waits (a 429/403 reset the operator can
+    see on the terminal) are not model time, so :meth:`extend` pushes the
+    deadline past them and the retry-until-reset behaviour survives the cap.
+    """
+
+    def __init__(self, timeout: float) -> None:
+        self.timeout = timeout
+        self._at = time.monotonic() + timeout
+
+    def remaining(self) -> float:
+        return self._at - time.monotonic()
+
+    def exceeded(self) -> bool:
+        return self.remaining() <= 0
+
+    def extend(self, seconds: float) -> None:
+        self._at += seconds
+
+
+def _completion_timeout_error(deadline: _Deadline, received: str = "") -> CompletionTimeoutError:
+    """The error for a completion that outlived its ``command_timeout``."""
+    detail = f" after {len(received)} chars" if received else ""
+    return CompletionTimeoutError(
+        f"Completion exceeded the {deadline.timeout:.0f}s cap (command_timeout)"
+        f"{detail} — the provider did not finish the response in time. Raise "
+        f"command_timeout in the agent spec if this model legitimately needs "
+        f"longer.",
+        timeout=deadline.timeout)
+
+
+def _check_deadline_budget(deadline: _Deadline | None, delay: float = 0.0) -> None:
+    """Raise if waiting *delay* more seconds would pass the completion deadline."""
+    if deadline is not None and deadline.remaining() <= delay:
+        raise _completion_timeout_error(deadline)
+
+
+def _read_body_under_deadline(resp: httpx.Response, deadline: _Deadline) -> None:
+    """Read a non-streaming response body, aborting at *deadline*.
+
+    httpx reads a non-streaming body inside ``send()``, so the deadline
+    cannot be applied by the caller after the fact: the request is sent with
+    ``stream=True`` and the body read here, under a watchdog that aborts the
+    socket when the budget runs out.
+    """
+    watchdog = _StallWatchdog(resp, stall_timeout=deadline.remaining(),
+                              deadline=deadline)
+    watchdog.start()
+    try:
+        resp.read()
+    except Exception:
+        if watchdog.fired():
+            raise _completion_timeout_error(deadline) from None
+        raise
+    finally:
+        watchdog.stop()
+    if watchdog.fired():
+        raise _completion_timeout_error(deadline)
+
+
+def _read_body(resp: httpx.Response, deadline: _Deadline | None) -> None:
+    """Read a lazily-sent response body, bounded by *deadline* when set."""
+    if deadline is None:
+        resp.read()
+    else:
+        _read_body_under_deadline(resp, deadline)
+
+
+def _response_socket(resp: httpx.Response) -> socket.socket | None:
+    """The TCP socket under *resp*, when the transport exposes one.
+
+    httpcore publishes the connection's network stream in the response
+    extensions and ``get_extra_info("socket")`` is its documented accessor.
+    Mock transports (tests) expose nothing, so the caller falls back to
+    ``close()``.
+    """
+    stream = resp.extensions.get("network_stream")
+    if stream is None:
+        return None
+    try:
+        sock = stream.get_extra_info("socket")
+    except Exception:  # noqa: BLE001 — a transport without the accessor
+        return None
+    return sock if isinstance(sock, socket.socket) else None
+
+
 class _StallWatchdog:
-    """Close a streaming response that goes silent mid-stream.
+    """Abort a streaming response that goes silent, or outlives its deadline.
 
     httpx applies its read timeout per socket read; a connection that
     delivered a few SSE lines and then goes quiet (dead proxy hop, half-open
     socket after suspend/resume) can sit inside ``iter_lines()`` for the
     whole flat timeout, five minutes of silence with no signal that anything
-    is wrong. The watchdog thread closes the response after
-    *stall_timeout* seconds without a line, which makes ``iter_lines()``
-    return on the consumer thread; :meth:`_create_streaming` turns that
-    early return into :class:`StreamStallError` so the retry loop in
-    :meth:`_retry_post` handles it.
+    is wrong. The watchdog thread aborts the response after *stall_timeout*
+    seconds without a line, or at *deadline* (a :class:`_Deadline`), whichever
+    comes first, which makes ``iter_lines()`` return on the consumer thread;
+    :meth:`_create_streaming` turns that early return into
+    :class:`StreamStallError` (stall) or :class:`CompletionTimeoutError`
+    (deadline).
+
+    The abort must ``shutdown(2)`` the socket, not merely ``close()`` it:
+    closing an fd does not wake a thread already blocked in ``recv()`` on it
+    (the blocked syscall keeps the fd alive), so a close-only watchdog leaves
+    the consumer stuck until the flat read timeout — the very hang it exists
+    to prevent. ``shutdown`` makes the blocked read return EOF.
     """
 
     def __init__(self, resp: httpx.Response,
-                 stall_timeout: float | None = None) -> None:
+                 stall_timeout: float | None = None,
+                 deadline: _Deadline | None = None) -> None:
         self._resp = resp
         # Read at construction, not as a default argument: the default would
         # freeze the module constant's value at import time.
         self._stall_timeout = (stall_timeout if stall_timeout is not None
                                else _STREAM_STALL_TIMEOUT_SECONDS)
+        self._deadline = deadline
         self._last_activity = time.monotonic()
         self._done = threading.Event()
-        self._fired = False
+        self._reason: str | None = None
         self._thread = threading.Thread(
             target=self._watch, name="sse-stall-watchdog", daemon=True)
 
     @property
     def stall_timeout(self) -> float:
         return self._stall_timeout
+
+    @property
+    def reason(self) -> str | None:
+        """``"stall"``, ``"deadline"``, or ``None`` for a clean stream end."""
+        return self._reason
 
     def start(self) -> None:
         self._thread.start()
@@ -159,18 +266,32 @@ class _StallWatchdog:
         self._thread.join(timeout=_STALL_WATCHDOG_POLL_SECONDS * 2 + 1)
 
     def fired(self) -> bool:
-        """Whether the watchdog closed the response (vs. a clean stream end)."""
-        return self._fired
+        """Whether the watchdog aborted the response (vs. a clean stream end)."""
+        return self._reason is not None
 
     def _watch(self) -> None:
         while not self._done.wait(_STALL_WATCHDOG_POLL_SECONDS):
-            if time.monotonic() - self._last_activity >= self._stall_timeout:
-                self._fired = True
-                try:
-                    self._resp.close()
-                except Exception:  # noqa: BLE001 — best effort
-                    pass
+            now = time.monotonic()
+            if self._deadline is not None and self._deadline.exceeded():
+                self._reason = "deadline"
+                self._abort()
                 return
+            if now - self._last_activity >= self._stall_timeout:
+                self._reason = "stall"
+                self._abort()
+                return
+
+    def _abort(self) -> None:
+        sock = _response_socket(self._resp)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        try:
+            self._resp.close()
+        except Exception:  # noqa: BLE001 — best effort
+            pass
 
 
 # ── rate limiter (token-bucket) ───────────────────────────────────────────────
@@ -489,29 +610,37 @@ class _Completions:
     def _retry_post(self, url: str, headers: dict[str, str], payload: dict[str, Any],
                     stream: bool = False, on_rate_limit_wait: "Callable[..., None] | None" = None,
                     on_request_attempt: "Callable[[Any], None] | None" = None,
-                    read_timeout_retries: int = 0) -> httpx.Response:
+                    read_timeout_retries: int = 0,
+                    deadline: _Deadline | None = None) -> httpx.Response:
         server_error_retries = 0
         connect_error_retries = 0
         quota_retries = 0
         while True:
+            _check_deadline_budget(deadline)
             self._client._rate_limiter.acquire()
             try:
                 if on_request_attempt is not None:
                     on_request_attempt({"payload": payload})
                 request = self._client._http.build_request(
                     "POST", url, headers=headers, json=payload)
-                resp = self._client._http.send(request, stream=stream)
-                if stream and resp.status_code >= 400:
+                # A non-streaming body is read by httpx inside send(), which
+                # would bypass the completion deadline; send lazily and read
+                # it below instead. Without a deadline the old eager send is
+                # kept, so a caller that never sets one sees no change.
+                lazy = stream or deadline is not None
+                resp = self._client._http.send(request, stream=lazy)
+                if lazy and (resp.status_code >= 400 or not stream):
                     # An errored streaming response is handled below via
                     # resp.text/.json(), which httpx forbids on an unread
                     # stream — read it now while the 2xx path stays lazy
                     # for iter_lines().
-                    resp.read()
+                    _read_body(resp, deadline)
             except httpx.ReadTimeout:
                 retry = self._should_retry_read_timeout(read_timeout_retries)
                 if retry is None:
                     raise
                 read_timeout_retries, delay = retry
+                _check_deadline_budget(deadline, delay)
                 print(
                     f"  [read-timeout] request/stream timed out (no response or "
                     f"no SSE line for too long) — retry "
@@ -525,6 +654,7 @@ class _Completions:
                     raise
                 connect_error_retries += 1
                 delay = _CONNECT_ERROR_INITIAL_DELAY_SECONDS * (2 ** (connect_error_retries - 1))
+                _check_deadline_budget(deadline, delay)
                 print(
                     f"  [connect-error] {type(exc).__name__}: {exc} — retry "
                     f"{connect_error_retries}/{_MAX_CONNECT_ERROR_RETRIES} in {delay}s …",
@@ -540,6 +670,7 @@ class _Completions:
                 server_delay: float | None = _retry_delay_seconds(resp.headers)
                 delay = (server_delay if server_delay is not None
                          else _SERVER_ERROR_INITIAL_DELAY_SECONDS * (2 ** (server_error_retries - 1)))
+                _check_deadline_budget(deadline, delay)
                 print(
                     f"  [HTTP {resp.status_code}] transient server error — retry "
                     f"{server_error_retries}/{_MAX_SERVER_ERROR_RETRIES} in {delay:.0f}s …",
@@ -574,6 +705,11 @@ class _Completions:
                         error_message=error_message,
                     )
                 self._sleep_until_reset(retry_429, on_rate_limit_wait)
+                if deadline is not None:
+                    # A provider-dictated wait is not model time: push the
+                    # deadline past it so the retry-until-reset behaviour
+                    # survives the completion cap.
+                    deadline.extend(retry_429)
                 continue
             if resp.status_code == 403:
                 # A 403 is normally "not allowed", but Kimi's Coding Plan
@@ -591,6 +727,8 @@ class _Completions:
                     self._sleep_until_reset(retry_403, on_rate_limit_wait,
                                             label="quota exhausted (HTTP 403)",
                                             body=resp.text)
+                    if deadline is not None:
+                        deadline.extend(retry_403)
                     continue
                 body = (resp.text or "").strip()
                 if retry_403 is not None or _QUOTA_DENIAL_RE.search(body):
@@ -659,15 +797,20 @@ class _Completions:
             payload.update(extra_body)
 
         url, headers = self._build_url_and_headers()
+        # getattr: test doubles and older callers build a client without the
+        # attribute; absent means "no cap", the historical behaviour.
+        completion_timeout = getattr(self._client, "_completion_timeout", None)
+        deadline = _Deadline(completion_timeout) if completion_timeout else None
 
         if on_content_delta is not None:
             return self._create_streaming(url, headers, payload,
                                           on_content_delta, on_reasoning_delta,
                                           on_rate_limit_wait, on_raw_response,
-                                          on_request_attempt)
+                                          on_request_attempt, deadline)
 
         resp = self._retry_post(url, headers, payload, on_rate_limit_wait=on_rate_limit_wait,
-                                on_request_attempt=on_request_attempt)
+                                on_request_attempt=on_request_attempt,
+                                deadline=deadline)
         if resp.status_code >= 400:
             print(f"  [HTTP {resp.status_code}] {resp.text[:2000]}", flush=True)
             raise _http_error(resp)
@@ -681,7 +824,8 @@ class _Completions:
                           on_reasoning_delta: "Callable[[str], None] | None" = None,
                           on_rate_limit_wait: "Callable[..., None] | None" = None,
                           on_raw_response: "Callable[[Any], None] | None" = None,
-                          on_request_attempt: "Callable[[Any], None] | None" = None) -> _Response:
+                          on_request_attempt: "Callable[[Any], None] | None" = None,
+                          deadline: _Deadline | None = None) -> _Response:
         payload = {**payload, "stream": True,
                    # Chat-completions servers only attach usage to a stream
                    # when asked; without it the final chunk carries no usage
@@ -703,13 +847,14 @@ class _Completions:
             resp = self._retry_post(url, headers, payload, stream=True,
                                     on_rate_limit_wait=on_rate_limit_wait,
                                     on_request_attempt=on_request_attempt,
-                                    read_timeout_retries=read_timeout_retries)
+                                    read_timeout_retries=read_timeout_retries,
+                                    deadline=deadline)
             if resp.status_code >= 400:
                 print(f"  [HTTP {resp.status_code}] {resp.text[:2000]}", flush=True)
                 raise _http_error(resp)
 
             try:
-                watchdog = _StallWatchdog(resp)
+                watchdog = _StallWatchdog(resp, deadline=deadline)
                 watchdog.start()
                 try:
                     for raw_line in resp.iter_lines():
@@ -781,11 +926,30 @@ class _Completions:
                                     entry["function"]["arguments"] += fn["arguments"]
                 finally:
                     watchdog.stop()
+            except Exception:
+                # The watchdog aborts the socket, which surfaces here as a
+                # transport error (ReadError/RemoteProtocolError), not as the
+                # ReadTimeout a stall used to raise. A deadline is final; a
+                # stall is swallowed so control reaches the shared retry path
+                # below, exactly as the old close()-based watchdog did.
+                if watchdog.reason == "deadline":
+                    assert deadline is not None
+                    raise _completion_timeout_error(
+                        deadline, assembled_reasoning + assembled_content) from None
+                if watchdog.reason is None:
+                    raise
             finally:
                 resp.close()
 
             if not watchdog.fired():
                 break
+
+            if watchdog.reason == "deadline":
+                # The completion outlived its cap: a retry would only start
+                # another full-length wait, so surface it now.
+                assert deadline is not None
+                raise _completion_timeout_error(
+                    deadline, assembled_reasoning + assembled_content) from None
 
             # The stream stalled mid-response: retry it like a pre-response
             # read timeout, sharing the same budget. The retry starts a fresh
@@ -797,6 +961,7 @@ class _Completions:
                     watchdog.stall_timeout,
                     assembled_reasoning + assembled_content) from None
             read_timeout_retries, delay = retry
+            _check_deadline_budget(deadline, delay)
             print(
                 f"  [read-timeout] stream stalled (no SSE line for "
                 f"{watchdog.stall_timeout:.0f}s) — retry "
@@ -942,12 +1107,18 @@ class OpenAI:
 
     def __init__(self, *, api_key: str, base_url: str, auth_header: str = "Authorization",
                  max_rpm: int = 40, extra_headers: dict[str, str] | None = None,
-                 timeout: float = 300.0) -> None:
+                 timeout: float = 300.0,
+                 completion_timeout: float | None = None) -> None:
         self._api_key = api_key
         self._base_url = base_url
         self._auth_header = auth_header
         self._extra_headers = dict(extra_headers) if extra_headers else None
         self._timeout = timeout
+        # Wall-clock cap on one completion (the spec's ``command_timeout``,
+        # the same field that bounds a run:// subprocess). ``timeout`` above
+        # is per socket read and cannot bound a response that keeps
+        # trickling; None keeps the historical unbounded behaviour.
+        self._completion_timeout = completion_timeout
         # http2=True negotiates HTTP/2 with providers that offer it via ALPN
         # (all four in-use endpoints do) and falls back to HTTP/1.1
         # transparently with those that don't. One persistent client per

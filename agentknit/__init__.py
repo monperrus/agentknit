@@ -9,6 +9,7 @@ from .exceptions import (
     PricingLimitExceededError,
     AuthenticationError,
     CacheProofError,
+    CompletionTimeoutError,
     ContextWindowExceededError,
     RateLimitError,
 )
@@ -165,7 +166,7 @@ __all__ = [
     "tool_spec_to_schema",
     "AgentProbeError", "AgentSpecDisabledError", "AgentSpecInvalidError",
     "PricingLimitExceededError", "AuthenticationError", "CacheProofError",
-    "ContextWindowExceededError", "RateLimitError",
+    "CompletionTimeoutError", "ContextWindowExceededError", "RateLimitError",
     "main", "run",
     "validate_schema", "create_client", "run_task", "run_agent", "run_repl", "run_async_repl",
     "SessionResult", "Session", "CancelToken", "EventCallback", "_default_event_handler",

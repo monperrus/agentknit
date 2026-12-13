@@ -78,3 +78,19 @@ class RateLimitError(AgentProbeError):
         # Provider business-error details, when the response exposes them.
         self.error_code = error_code
         self.error_message = error_message
+
+
+class CompletionTimeoutError(AgentProbeError):
+    """Raised when one model completion exceeds its wall-clock cap.
+
+    The cap is the spec's ``command_timeout`` (the same field that bounds a
+    ``run://`` subprocess), applied to an HTTP completion as a total
+    deadline. Without it a streaming response that keeps trickling SSE lines
+    (or a non-streaming one that never returns) can hold a turn open
+    indefinitely: httpx's ``timeout`` is per socket read, and the SSE stall
+    watchdog only fires on silence, so neither bounds the total duration.
+    """
+
+    def __init__(self, message: str, *, timeout: float) -> None:
+        super().__init__(message)
+        self.timeout = timeout

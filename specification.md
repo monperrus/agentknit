@@ -17,7 +17,7 @@ An agent spec is a JSON file that describes how agentknit should connect to a mo
 | `disabled` | boolean | no | If `true`, the agent refuses to start and raises `AgentSpecDisabledError`. |
 | `command` | array of strings | no | Argument vector for a `run://` backend, e.g. `["my-shim", "--model", "grok-4.6"]`.  Lets a spec parameterise its subprocess instead of the launcher exporting a process-wide environment variable.  Defaults to the bare path from the `run://` URI. |
 | `command_env` | object | no | Extra environment variables for a `run://` child process only; `os.environ` is left untouched. |
-| `command_timeout` | number | no | Seconds one `run://` completion may take (default 300). |
+| `command_timeout` | number | no | Seconds one completion may take (default 300). Bounds a `run://` subprocess and, for an HTTP endpoint, the total wall-clock time of one model response (the client `request_timeout` is only per socket read). |
 
 A `run://` backend accepts the URI in **either** `model` or `endpoint`, and the
 choice decides the session's identity:

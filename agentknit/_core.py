@@ -133,7 +133,7 @@ from . import _deferred_tools as _deferred
 from .exceptions import (
     AgentSpecDisabledError, AgentSpecInvalidError,
     PricingLimitExceededError, AuthenticationError, CacheProofError,
-    ContextWindowExceededError, RateLimitError,
+    CompletionTimeoutError, ContextWindowExceededError, RateLimitError,
 )
 from .slash_commands import REGISTRY as _slash_registry
 from .hooks import (
@@ -5467,6 +5467,17 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                                         request_started_at=request_started_at,
                                         error_kind="content_filter")
                     return _session_result(session)
+                if isinstance(exc, CompletionTimeoutError):
+                    # One completion outlived its command_timeout cap. The
+                    # message already says what to do; retrying the identical
+                    # payload would only start another full-length wait.
+                    err = str(exc)
+                    _emit_and_log_error(session, exc, err,
+                                        f"\n{YEL}{err}{RESET}",
+                                        client=client,
+                                        request_started_at=request_started_at,
+                                        error_kind="completion_timeout")
+                    return _session_result(session)
                 err = f"API error: {exc}"
                 _emit_and_log_error(session, exc, err, f"\n{RED}Error: {err}{RESET}",
                                     client=client, request_started_at=request_started_at)
@@ -6257,6 +6268,12 @@ def create_client(schema: "dict[str, Any]") -> "openai.OpenAI | SubprocessOpenAI
     auth        = schema.get("auth")
     max_rpm     = schema.get("max_rpm")
     kwargs: dict[str, Any] = {"timeout": schema.get("request_timeout", DEFAULT_REQUEST_TIMEOUT_S)}
+    # ``command_timeout`` bounds one completion for both backends: a run://
+    # subprocess (below) and an HTTP response (a total wall-clock cap, since
+    # the client ``timeout`` above is only per socket read). Same field, same
+    # default, so a spec that already caps its subprocess caps its HTTP
+    # completions too.
+    kwargs["completion_timeout"] = schema.get("command_timeout", openai.DEFAULT_SUBPROCESS_TIMEOUT)
     if max_rpm is not None:
         kwargs["max_rpm"] = max_rpm
     if binary_path is not None:

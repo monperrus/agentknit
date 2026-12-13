@@ -161,6 +161,26 @@ _last_queried_exec_id: str | None = None
 _tool_context = threading.local()
 
 
+def session_env() -> dict[str, str]:
+    """os.environ plus the identity of the session running the current tool.
+
+    Every shell a tool starts gets it, so a command can address the session
+    that ran it (``wake add --then agentknit:self``): ``AGENTKNIT_SESSION_ID``,
+    ``AGENTKNIT_MODEL`` and ``AGENTKNIT_PID`` (this process).  Read from the
+    per-dispatch tool context, not os.environ, so an in-process subagent's
+    shells name the subagent and the parent's keep naming the parent.
+    """
+    env = dict(os.environ)
+    session_id = getattr(_tool_context, "session_id", None)
+    if session_id:
+        env["AGENTKNIT_SESSION_ID"] = str(session_id)
+        env["AGENTKNIT_PID"] = str(os.getpid())
+        model = getattr(_tool_context, "model", None)
+        if model:
+            env["AGENTKNIT_MODEL"] = str(model)
+    return env
+
+
 def sweep_orphan_exec_files() -> int:
     """Delete capture files of executions unknown to this process, if stale.
 
@@ -389,6 +409,7 @@ def t_execute_async(command: str, wait_before_s: float = 0) -> tuple[str, dict[s
         r = json.dumps({"error": f"wait_before_s exceeds the {WAIT_BEFORE_MAX_SECONDS}s cap"})
         return r, {"result": r}
     session_id = getattr(_tool_context, "session_id", None)
+    env = session_env()  # here: _spawn runs in another thread, without this one's tool context
     exec_dir = (ASYNC_EXEC_DIR / session_id) if session_id else ASYNC_EXEC_DIR
     exec_dir.mkdir(parents=True, exist_ok=True)
     exec_id = uuid.uuid4().hex[:12]
@@ -447,6 +468,7 @@ def t_execute_async(command: str, wait_before_s: float = 0) -> tuple[str, dict[s
             stdout=stdout_fh,
             stderr=stderr_fh,
             preexec_fn=os.setsid,
+            env=env,
         )
         stdin_read_fh.close()   # process has inherited the fd; we don't need it
 

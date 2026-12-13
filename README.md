@@ -876,9 +876,9 @@ state — no file I/O.
 
 A sent message sits in an in-process FIFO inbox until something drains it
 with `poll_control_inbox(session)`. The interactive CLI REPL is the reference
-consumer: it polls before each prompt and runs a pending message as that
-turn's task, exactly as if typed. Nothing else drains the inbox
-automatically — a custom driver loop must poll it itself.
+consumer: it polls before each prompt, and while idle at the prompt, and runs
+a pending message as that turn's task, exactly as if typed. Nothing else
+drains the inbox automatically — a custom driver loop must poll it itself.
 
 Local only: a unix socket, `0600` permissions, no network exposure and no
 auth beyond filesystem ownership (mirrors `~/secrets/*`). Off by default —
@@ -889,6 +889,15 @@ no thread, no discoverable socket unless you opt in.
 snapshot saved before this feature lacks them, and restoring such a session
 just leaves the control socket disabled unless `control_socket=True` is
 passed again.
+
+## Session identity in shells
+
+Every shell a tool starts (`exec_shell`, `nohup`/background executions) gets
+`AGENTKNIT_SESSION_ID`, `AGENTKNIT_MODEL` and `AGENTKNIT_PID` (the agentknit
+process), so a command can address the session that ran it: e.g. the
+agent-fleet `wake add --then agentknit:self` wakes this session back (through
+its control socket while it runs, else by resuming it). They name the session
+whose tool started the shell, an in-process subagent's own included.
 
 ## Resuming sessions
 

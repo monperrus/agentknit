@@ -4666,6 +4666,7 @@ def _handle_tool_call(
           fmt=fmt_call(name, args, call_ts))
 
     _tool_module._tool_context.session_id = session.get("session_id")
+    _tool_module._tool_context.model = session.get("model")
     _tool_module._tool_context.tool_dispatch = tool_dispatch
     _tool_module._tool_context.tool_ttl_seconds = session.get("tool_ttl_seconds")
 
@@ -6785,6 +6786,12 @@ def _background_completions_pending() -> bool:
     return not _async_module.async_completion_queue.empty()
 
 
+def _control_message_pending(session: "Session") -> bool:
+    """True when the control socket queued a message not yet run as a turn."""
+    inbox = session.get("_control_inbox")
+    return inbox is not None and not inbox.empty()
+
+
 def _background_notice() -> str | None:
     """Drain finished background executions into a model-facing notice."""
     completions = _async_module.drain_completions()
@@ -7029,9 +7036,15 @@ def run_repl(
                 _repl_loop_body(pending, client, session, model, use_async_input=False)
                 continue
             try:
-                t = read_repl_input(f"{RL_BOLD}>{RL_RESET} ",
-                                    wake=_background_completions_pending)
+                t = read_repl_input(
+                    f"{RL_BOLD}>{RL_RESET} ",
+                    wake=lambda: (_background_completions_pending()
+                                  or _control_message_pending(session)))
             except BackgroundWake:
+                if _control_message_pending(session):
+                    # A control message (e.g. a wake.py wake-up) arrived while
+                    # the user was idle: the loop top runs it as the next turn.
+                    continue
                 # A nohup execution finished while the user was idle: ping the
                 # model with it instead of waiting for the next keystroke.
                 _repl_ping_turn(client, session, model, use_async_input=False)

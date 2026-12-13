@@ -44,6 +44,7 @@ from .async_toolkit import (  # noqa: E402,A
     enable_nohup,
     get_async_command_for_output_path,
     nohup_tool_specs,
+    session_env,
     t_execute_async,
     t_nohup,
     t_query_exec,
@@ -56,7 +57,7 @@ __all__ = [  # re-exports (mypy --no-implicit-reexport)
     "_async_add_inline", "_async_executions", "_async_exec_lock",
     "_async_last_lines", "_async_try_inline", "_tool_context",
     "async_completion_queue", "enable_nohup",
-    "get_async_command_for_output_path", "nohup_tool_specs",
+    "get_async_command_for_output_path", "nohup_tool_specs", "session_env",
     "t_execute_async", "t_nohup", "t_query_exec", "t_nohup_wait",
     "DEFAULT_TOOL_TTL_S", "EXEC_SHELL_MARGIN_S",
 ]
@@ -489,6 +490,7 @@ def t_run(command: str) -> tuple[str, dict[str, object]]:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             preexec_fn=os.setsid,
+            env=session_env(),
         )
         _active_proc = proc
 

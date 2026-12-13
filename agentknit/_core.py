@@ -4434,6 +4434,35 @@ _CONTEXT_LIMIT_RE = re.compile(
 )
 
 
+_CONTENT_FILTER_RE = re.compile(
+    r"content_filter|content filter|blocked by label|jailbreak|"
+    r"responsible.?ai|content.?management.?policy",
+    re.IGNORECASE,
+)
+# The provider's own label for what tripped the filter, e.g.
+# ``Response content blocked by label 'Jailbreak'.``
+_CONTENT_FILTER_LABEL_RE = re.compile(
+    r"blocked by label ['\"]([^'\"]+)['\"]", re.IGNORECASE)
+
+
+def _content_filter_label(exc: BaseException) -> str | None:
+    """Return the provider's content-filter label, or ``None`` if not a block.
+
+    Azure AI Foundry answers a filtered completion with HTTP 400 whose body is
+    a *successful-looking* chat.completion carrying
+    ``finish_reason: "content_filter"`` and
+    ``content_filter_results.error.message: "Response content blocked by
+    label 'Jailbreak'."``.  The generic ``API error: {exc}`` path dumps that
+    whole JSON blob at the operator with no hint of what to do; this detector
+    lets the turn end with a plain, actionable message instead.
+    """
+    text = str(exc)
+    if not _CONTENT_FILTER_RE.search(text):
+        return None
+    match = _CONTENT_FILTER_LABEL_RE.search(text)
+    return match.group(1) if match else ""
+
+
 def _is_context_window_error(exc: BaseException) -> bool:
     """Return True when *exc* is a provider rejection for an over-limit prompt.
 
@@ -5418,6 +5447,24 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                           retries=context_overflow_retries,
                           fmt=f"\n{RED}Context window still exceeded after "
                               f"compaction; aborting turn.{RESET}")
+                    return _session_result(session)
+                label = _content_filter_label(exc)
+                if label is not None:
+                    # The provider's safety filter refused the *response*
+                    # (Azure AI Foundry reports this as HTTP 400 with
+                    # finish_reason "content_filter"). Retrying the identical
+                    # payload cannot help, and the raw JSON blob is useless to
+                    # the operator: say what happened and what to do.
+                    named = f" (label {label!r})" if label else ""
+                    err = (f"Content filter blocked the model's response{named}. "
+                           f"The provider refused to return this completion; "
+                           f"rephrase the request or start a new session "
+                           f"(/new) to drop the flagged history.")
+                    _emit_and_log_error(session, exc, err,
+                                        f"\n{YEL}{err}{RESET}",
+                                        client=client,
+                                        request_started_at=request_started_at,
+                                        error_kind="content_filter")
                     return _session_result(session)
                 err = f"API error: {exc}"
                 _emit_and_log_error(session, exc, err, f"\n{RED}Error: {err}{RESET}",

@@ -151,6 +151,7 @@ from ._journal import (
     replay_journal,
 )
 from ._control import ControlServer, _control_socket_path
+from . import _registry
 
 
 DEFAULT_ENDPOINT = "https://openrouter.ai/api/v1"
@@ -3965,6 +3966,8 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
         _deferred.prepare(cast("dict[str, Any]", session), loading or "eager", tool_search)
     if not bare:
         _awareness_checklist(session)
+    if sys.stdin.isatty() and sys.stdout.isatty():  # a terminal session: what a crash leaves to reopen
+        _registry.register(session)
     return session
 
 

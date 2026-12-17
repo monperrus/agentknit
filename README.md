@@ -901,6 +901,14 @@ whose tool started the shell, an in-process subagent's own included.
 
 ## Resuming sessions
 
+While a terminal session runs (stdin and stdout are a tty, not
+`--non-interactive`), `$AGENTKNIT_STATE_HOME/sessions/<pid>.json` (default
+`~/.local/state/agentknit`) records it: `pid`, `procStart` (tells a reused pid
+apart), `sessionId`, `model`, `cwd`, `argv`, `startedAt`; the file is removed
+when the process exits. A record whose process is gone names a session a crash
+or power loss killed: `recover-agent-sessions` reopens those. Same contract as
+Claude Code's `~/.claude/sessions/<pid>.json`.
+
 A session is resumed with ``--session <id>`` (CLI) or ``session_id=`` (SDK).
 Resume always continues on the endpoint the session was **created** on, not on
 whatever the current `--endpoint` / CLI default resolves to: the endpoint is

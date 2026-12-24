@@ -2789,9 +2789,12 @@ def _bind_schema_to_resumed_session(
     # resumes with it after resume, even when launched by the generic CLI.
     cache_meta = meta.get("cache")
     if isinstance(cache_meta, dict):
-        for key in ("min_cacheable_tokens", "cache_ttl_seconds", "reports_cache_on_hit_only"):
-            if cache_meta.get(key) is not None:
-                bound.setdefault(key, cache_meta[key])
+        # Snapshot key → schema key, as written by _save_messages_snapshot.
+        for saved, key in (("min_cacheable_tokens", "min_cacheable_tokens"),
+                           ("ttl_seconds", "cache_ttl_seconds"),
+                           ("reports_cache_on_hit_only", "reports_cache_on_hit_only")):
+            if cache_meta.get(saved) is not None:
+                bound.setdefault(key, cache_meta[saved])
     auth = meta.get("auth")
     if isinstance(auth, dict) and auth:
         # Key sources the resumed session never used are dropped, not merged:

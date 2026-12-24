@@ -343,3 +343,29 @@ def test_port_preserves_inference_db_for_later_resume(monkeypatch, tmp_path):
     assert path is not None
     data = json.loads(path.read_text())
     assert data["metadata"]["auth"]["inference_db"] == "kimi-coding"
+
+
+# ── cache knobs survive a save → resume round trip ───────────────────────────
+
+def _save_session(monkeypatch, tmp_path, **knobs) -> str:
+    monkeypatch.setattr(core, "LOG_BASE", tmp_path)
+    session = core.init_session({"model": "m", "endpoint": Z_AI,
+                                 "tool_specs": [], "tool_dispatch": {}, **knobs})
+    session["messages"].append({"role": "user", "content": "hi"})
+    core._save_messages_snapshot(session)
+    return session["session_id"]
+
+
+def test_cache_knobs_survive_resume_by_an_undeclared_schema(monkeypatch, tmp_path):
+    knobs = {"min_cacheable_tokens": 256, "cache_ttl_seconds": 300,
+             "reports_cache_on_hit_only": True}
+    sid = _save_session(monkeypatch, tmp_path, **knobs)
+    bound = _bind_schema_to_resumed_session({"model": "m", "endpoint": Z_AI}, sid)
+    assert {k: bound.get(k) for k in knobs} == knobs
+
+
+def test_ttl_declared_at_resume_wins_over_the_snapshot(monkeypatch, tmp_path):
+    sid = _save_session(monkeypatch, tmp_path, cache_ttl_seconds=300)
+    bound = _bind_schema_to_resumed_session(
+        {"model": "m", "endpoint": Z_AI, "cache_ttl_seconds": 60}, sid)
+    assert bound["cache_ttl_seconds"] == 60

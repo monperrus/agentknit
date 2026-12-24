@@ -177,6 +177,25 @@ agent-probe <model> --min-cacheable-tokens 4096
 Defaults to `0` (no minimum) — any zero-cache-hit call after the first is
 still treated as a genuine cache miss unless you configure this.
 
+#### Providers that report caching only on a hit
+
+Kimi sends `cached_tokens` when a prompt hits the cache and omits the field on
+a miss, whatever the prompt size. The first call of a session is a miss unless a
+recent session left a shared prefix (system prompt, tools) warm,
+so it carries no cache accounting although caching works. Declare it in the
+agent spec JSON:
+
+```json
+{
+  "model": "...",
+  "reports_cache_on_hit_only": true
+}
+```
+
+An absent field then counts as 0 cached tokens: the first call passes, and a
+miss on a later call still emits `cache_proof_missing`. A response with no
+usage at all still aborts the first call.
+
 ### Defining tools with `Tool` & `build_tool_spec`
 
 Declare tools using the `Tool` dataclass and convert them into the schema/dispatch

@@ -1373,6 +1373,11 @@ def _enforce_cache_proof(session: Session, usage: object) -> None:
     works fine for larger prompts.  If the current call's prompt is below
     that floor, a zero-cache response is treated as expected and skipped
     rather than warned about.  See :data:`DEFAULT_MIN_CACHEABLE_TOKENS`.
+
+    With ``session["reports_cache_on_hit_only"]`` the provider omits its cache
+    fields on a miss (Kimi), so their absence from a counted prompt reads as
+    "0 cached tokens" at any prompt size.  A first call that misses
+    passes; later misses still warn.
     """
     if not session.get("strict_cache_proof", True):
         return
@@ -1397,6 +1402,11 @@ def _enforce_cache_proof(session: Session, usage: object) -> None:
     cached_tokens = getattr(usage, "cached_tokens", 0) or 0
     prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
     cache_creation = getattr(usage, "cache_creation_tokens", 0) or 0
+
+    # Absent cache fields mean a miss here, not missing accounting.  A response
+    # without even a prompt count carries no usage at all and proves nothing.
+    if session.get("reports_cache_on_hit_only", False) and prompt_tokens > 0:
+        has_cache_proof = True
 
     # A genuine cache read or write proves prefix caching works; remember it
     # so any temporary "no cache proof" status-bar warning can clear itself.
@@ -2324,6 +2334,7 @@ def _save_messages_snapshot(session: Session) -> None:
             "cache": {
                 "min_cacheable_tokens": session.get("min_cacheable_tokens"),
                 "ttl_seconds": session.get("cache_ttl_seconds"),
+                "reports_cache_on_hit_only": session.get("reports_cache_on_hit_only", False),
             },
             # Compaction knobs so a resumed session keeps the trigger that
             # matches its context window (informational; runtime state lives
@@ -2778,7 +2789,7 @@ def _bind_schema_to_resumed_session(
     # resumes with it after resume, even when launched by the generic CLI.
     cache_meta = meta.get("cache")
     if isinstance(cache_meta, dict):
-        for key in ("min_cacheable_tokens", "cache_ttl_seconds"):
+        for key in ("min_cacheable_tokens", "cache_ttl_seconds", "reports_cache_on_hit_only"):
             if cache_meta.get(key) is not None:
                 bound.setdefault(key, cache_meta[key])
     auth = meta.get("auth")
@@ -3055,6 +3066,9 @@ class Session(TypedDict):
     max_output_tokens: int | None
     strict_cache_proof: bool
     reports_prompt_tokens: bool
+    # The provider sends its cache fields only on a hit: absent means 0 cached.
+    # NotRequired: sessions saved before this key existed must still restore.
+    reports_cache_on_hit_only: NotRequired[bool]
     min_cacheable_tokens: int
     # Provider prefix-cache TTL (s).  Resuming after this gap is a "cold"
     # resume: the cache has expired and the prompt is fully re-processed.
@@ -3706,6 +3720,7 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
         "max_output_tokens": max_output_tokens or schema.get("max_output_tokens"),
         "strict_cache_proof": strict_cache_proof,
         "reports_prompt_tokens": schema.get("reports_prompt_tokens", True),
+        "reports_cache_on_hit_only": bool(schema.get("reports_cache_on_hit_only", False)),
         "llm_call_count":  0,
         "_cache_status":   "ok",
         "on_event":        on_event or _default_event_handler,

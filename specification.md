@@ -60,6 +60,7 @@ model on to the subprocess:
 | `options` | array of strings | no | Extra feature flags (see [Options](#options)). |
 | `max_output_tokens` | integer | no | Override the default `max_tokens` value sent with every API request. |
 | `reports_prompt_tokens` | boolean | no | Set `false` when the backend never reports an input token count (some non-OpenAI protocols carry none).  Prefix caching is then unverifiable rather than broken: strict cache proof stands down with a one-off `cache_unmeasurable` event instead of aborting, and stays armed for every other provider.  Prefer this over `--no-strict-cache-proof`, which disables the check wholesale. |
+| `reports_cache_on_hit_only` | boolean | no | Set `true` when the backend sends its cache fields only on a cache hit and omits them on a miss (e.g. Kimi).  A response without them then counts as 0 cached tokens instead of missing accounting: a first call that misses does not abort, and later misses still emit `cache_proof_missing`. |
 | `context_window` | integer | no | Declared context window size of the model in tokens.  Currently used as the default denominator for the token-awareness countdown (see [Token awareness](#token-awareness)); raising it past the compaction trigger is deliberate over-provisioning — compaction still runs at the trigger.  Also settable via the `--context-window N` CLI flag, applied on top of the loaded spec (works with `run://` models without a spec file). |
 
 ### Token awareness

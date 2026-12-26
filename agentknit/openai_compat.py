@@ -578,7 +578,8 @@ class _Response:
         self.usage = usage
         # OpenRouter reports which upstream provider served the request.
         self.provider = provider
-        # Assembled reasoning trace from streaming (None for non-streaming responses).
+        # Reasoning trace: assembled from the stream, or from the thinking
+        # parts of a list-shaped content; None when there is none.
         self.reasoning: str | None = None
 
 
@@ -889,14 +890,16 @@ class _Completions:
                         for choice in chunk.get("choices") or []:
                             delta = choice.get("delta") or {}
 
-                            # reasoning_content (nvidia/stepfun) or reasoning (OpenRouter)
+                            content_piece, thought = _split_content(delta.get("content"))
+
+                            # reasoning_content (nvidia/stepfun), reasoning
+                            # (OpenRouter) or thinking parts (Mistral)
                             reasoning_piece = (delta.get("reasoning_content")
-                                               or delta.get("reasoning") or "")
+                                               or delta.get("reasoning") or thought)
                             if reasoning_piece and on_reasoning_delta:
                                 assembled_reasoning += reasoning_piece
                                 on_reasoning_delta(reasoning_piece)
 
-                            content_piece = delta.get("content") or ""
                             if content_piece:
                                 assembled_content += content_piece
                                 if on_content_delta:
@@ -1040,18 +1043,43 @@ def _parse_tool_call(tc: dict[str, Any]) -> _ToolCall:
     )
 
 
+def _split_content(content: Any) -> tuple[Any, str]:
+    """Return ``(text, reasoning)`` for a message or delta ``content``.
+
+    Usually a string, returned as is. Mistral sends a list of typed parts for
+    reasoning models: ``{"type": "thinking", "thinking": [text parts]}`` and
+    ``{"type": "text", "text": ...}``.
+    """
+    if not isinstance(content, list):
+        return content, ""
+    text = ""
+    reasoning = ""
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "thinking":
+            inner = part.get("thinking")
+            reasoning += inner if isinstance(inner, str) else (_split_content(inner)[0] or "")
+        else:
+            text += part.get("text") or ""
+    return text or None, reasoning
+
+
 def _parse_response(data: dict[str, Any]) -> _Response:
     """Build a _Response from a parsed OpenAI-format dict (shared by HTTP and subprocess)."""
     choices = []
+    reasoning = ""
     for c in data.get("choices", []):
         m = c.get("message", {})
         raw_tcs = m.get("tool_calls")
         tool_calls = None
         if raw_tcs:
             tool_calls = [_parse_tool_call(tc) for tc in raw_tcs]
+        content, thought = _split_content(m.get("content"))
+        reasoning = reasoning or thought
         choices.append(_Choice(_Message(
             role=m.get("role", "assistant"),
-            content=m.get("content"),
+            content=content,
             tool_calls=tool_calls,
         )))
     u = data.get("usage") or {}
@@ -1073,7 +1101,7 @@ def _parse_response(data: dict[str, Any]) -> _Response:
     cached_tokens = next((int(v) for v in cached_candidates if v is not None), 0)
     cache_creation = next((int(v) for v in cache_creation_candidates if v is not None), 0)
     has_cache_proof = any(v is not None for v in [*cached_candidates, *cache_creation_candidates])
-    return _Response(choices, _Usage(
+    response = _Response(choices, _Usage(
         total_tokens=u.get("total_tokens", 0) or 0,
         prompt_tokens=u.get("prompt_tokens", 0) or 0,
         completion_tokens=u.get("completion_tokens", 0) or 0,
@@ -1083,6 +1111,9 @@ def _parse_response(data: dict[str, Any]) -> _Response:
         cache_creation_tokens=cache_creation,
         has_cache_proof=has_cache_proof,
     ), provider=data.get("provider"))
+    if reasoning:
+        response.reasoning = reasoning
+    return response
 
 
 class _Chat:

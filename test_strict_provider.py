@@ -72,3 +72,31 @@ def test_the_user_field_can_be_left_out(tmp_path: Any, monkeypatch: Any, options
     core.run_turn(client, "test/model", session, "hi")
     core.side_query(client, "test/model", session, "why?")
     assert [bool(r.get("user")) for r in client.requests] == [sent, sent]
+
+
+def _thinking(text: str) -> dict[str, Any]:
+    return {"type": "thinking", "thinking": [{"type": "text", "text": text}]}
+
+
+def test_streamed_content_parts_split_into_reasoning_and_text() -> None:
+    client, _ = _http_client(_sse({"content": ""}, {"content": [_thinking("Let me")]},
+                                  {"content": [_thinking(" see"), {"type": "text", "text": "4"}]},
+                                  {"content": "2"}))
+    text: list[str] = []
+    reasoning: list[str] = []
+    resp = client.chat.completions.create(model="m", messages=CLEAN, on_content_delta=text.append,
+                                          on_reasoning_delta=reasoning.append)
+    assert (text, reasoning) == (["4", "2"], ["Let me", " see"])
+    assert (resp.choices[0].message.content, resp.reasoning) == ("42", "Let me see")
+
+
+@pytest.mark.parametrize("content, text, reasoning", [
+    ([_thinking("hm"), {"type": "text", "text": "42"}], "42", "hm"),
+    ([_thinking("hm")], None, "hm"),  # a tool call: thinking, no text
+    ("42", "42", None),
+    (None, None, None),
+])
+def test_whole_content_parts_split_into_reasoning_and_text(content: Any, text: Any, reasoning: Any) -> None:
+    client, _ = _http_client(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
+    resp = client.chat.completions.create(model="m", messages=CLEAN)
+    assert (resp.choices[0].message.content, resp.reasoning) == (text, reasoning)

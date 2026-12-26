@@ -81,7 +81,7 @@ class RateLimitError(AgentProbeError):
 
 
 class CompletionTimeoutError(AgentProbeError):
-    """Raised when one model completion exceeds its wall-clock cap.
+    """Raised when one model completion exceeds its cap on model time.
 
     The cap is the spec's ``command_timeout`` (the same field that bounds a
     ``run://`` subprocess), applied to an HTTP completion as a deadline on

@@ -127,7 +127,7 @@ if TYPE_CHECKING:
     from .sandbox import ToolExecutor
 
 from . import openai_compat as openai
-from .openai_compat import SubprocessOpenAI, wire_messages
+from .openai_compat import RAISE_CAP_HINT, SubprocessOpenAI, wire_messages
 
 from . import async_toolkit as _async_module
 from . import tool_library as _tool_module
@@ -771,7 +771,18 @@ def _load_spec_file(path: Path) -> "dict[str, Any]":
             f"Spec file {path} is not valid JSON: {e}", model=path.name,
         ) from None
     print(f"{DIM}Using schema file {path.name}{RESET}")
-    return data
+    return _with_spec_path(data, path)
+
+
+def _with_spec_path(schema: "dict[str, Any]", path: Path) -> "dict[str, Any]":
+    """Record in *schema* the file it was loaded from.
+
+    The path is kept under a private key, so a later error can name the
+    file to edit (``command_timeout`` in a completion timeout) instead of
+    "the agent spec". A spec built in memory never gets the key.
+    """
+    schema["_spec_path"] = str(path)
+    return schema
 
 
 def load_specification(model: str, endpoint: str = "", spec_path: str | None = None,
@@ -850,7 +861,7 @@ def _load_specification(model: str, endpoint: str, spec_path: str | None = None)
         if path.exists():
             print(f"{DIM}Using specification from {path.name}{RESET}")
             with path.open() as f:
-                return cast(dict[str, Any], json.load(f))
+                return _with_spec_path(cast(dict[str, Any], json.load(f)), path)
         return {
             "model":       model,
             "endpoint":    endpoint,
@@ -876,14 +887,14 @@ def _load_specification(model: str, endpoint: str, spec_path: str | None = None)
         if candidate.exists():
             print(f"{DIM}Using cached probe at {candidate.name}{RESET}")
             with candidate.open() as f:
-                return cast(dict[str, Any], json.load(f))
+                return _with_spec_path(cast(dict[str, Any], json.load(f)), candidate)
 
     # Also check the working directory for a user-created spec.
     cwd_path = Path.cwd() / f"agent_spec_{safe_model_name(model)}.json"
     if cwd_path.exists():
         print(f"{DIM}Using specification from {cwd_path.name}{RESET}")
         with cwd_path.open() as f:
-            return cast(dict[str, Any], json.load(f))
+            return _with_spec_path(cast(dict[str, Any], json.load(f)), cwd_path)
 
     if endpoint:
         return {
@@ -3176,6 +3187,11 @@ class Session(TypedDict):
     # post-first-call response exposed no cache proof.  A UI can surface
     # "missing" as a temporary status-bar warning and clear it on "ok".
     _cache_status: NotRequired[str]
+    # The spec file the session was started from (absent for a spec built
+    # in memory) and the cap it sets on one completion, in seconds.  An
+    # error inside a turn names the file to edit to raise the cap.
+    spec_path: NotRequired[str]
+    command_timeout: NotRequired[float]
     _continue_requested: NotRequired[bool]
     # runtime tool management (/tool remove → parked, /tool activate → restore)
     _removed_tools: NotRequired[dict[str, dict[str, Any]]]
@@ -3425,6 +3441,14 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
         # Messages, usage totals, call count, session id, cache key, etc.
         # are preserved from the saved session.
         restored: Session = dict(session)  # type: ignore[assignment]  # shallow copy – we override several keys below
+        # The spec the session is run with now decides where the cap is
+        # raised and what it is: a resume may load another file than the
+        # one that started the session.
+        cast("dict[str, Any]", restored).pop("spec_path", None)
+        if schema.get("_spec_path"):
+            restored["spec_path"] = str(schema["_spec_path"])
+        restored["command_timeout"] = schema.get(
+            "command_timeout", openai.DEFAULT_SUBPROCESS_TIMEOUT)
         if session_dir is not None:
             restored["session_dir"] = Path(session_dir)
         if durable_sink is not None:
@@ -3705,6 +3729,11 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
         "cache_key":       cache_key or session_id,
         "model":           model,
         "endpoint":        schema.get("endpoint", ""),
+        # Where the spec came from and the cap it sets, so an error inside a
+        # turn can name the file to edit (a spec built in memory has no
+        # file: the key is then absent, and the error says "the agent spec").
+        **({"spec_path": schema["_spec_path"]} if schema.get("_spec_path") else {}),
+        "command_timeout": schema.get("command_timeout", openai.DEFAULT_SUBPROCESS_TIMEOUT),
         # Auth *configuration* (never the resolved key itself) so a snapshot
         # can be replayed without the wrapper that injected it.  One key
         # source only: keyring (keyring_service+keyring_username) takes
@@ -3835,6 +3864,8 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
                    "session_id": session_id,
                    "mode": behaviour.get("call_delivery_mode"),
                    "non_interactive": non_interactive,
+                   "command_timeout": session["command_timeout"],
+                   **({"spec_path": session["spec_path"]} if "spec_path" in session else {}),
                    "cwd": os.getcwd(),
                    "sandbox_policy": (tool_executor.policy.metadata()  # type: ignore[union-attr]
                                       if getattr(tool_executor, "policy", None) else None),
@@ -4034,8 +4065,11 @@ def _completion_timeout_text(exc: CompletionTimeoutError, session: Session) -> s
     The exception says what happened (cap, text received, retries, provider
     waits) and how to raise the cap. This adds the one retry instruction,
     for the way the session is run: ``/c`` in a REPL, or the command that
-    resumes the session (as the ``Resume:`` line prints it) for a later
-    run, the only way in one-shot mode where no slash command can be typed.
+    resumes the session for a later run, the only way in one-shot mode
+    where no slash command can be typed.
+
+    When the session was started from a spec file, the sentence that says
+    where to raise the cap names that file instead of "the agent spec".
     """
     session_id = session["session_id"]
     # A session built without init_session (an embedder's hand-made dict)
@@ -4052,7 +4086,15 @@ def _completion_timeout_text(exc: CompletionTimeoutError, session: Session) -> s
     else:
         retry = (f"Retry with /c (same conversation, no new message), or resume "
                  f"with {resume_cmd}")
-    return f"{exc} {retry}."
+    # The exception ends with the generic sentence about the agent spec. A
+    # session started from a spec file names that file instead: it is the
+    # one the operator edits to raise the cap.
+    text = str(exc)
+    spec_path = session.get("spec_path")
+    if spec_path and text.endswith(RAISE_CAP_HINT):
+        text = (f"{text[:-len(RAISE_CAP_HINT)]}. Raise command_timeout in "
+                f"{spec_path} if this model legitimately needs longer.")
+    return f"{text} {retry}."
 
 
 def _emit_and_log_error(
@@ -6329,10 +6371,10 @@ def create_client(schema: "dict[str, Any]") -> "openai.OpenAI | SubprocessOpenAI
     max_rpm     = schema.get("max_rpm")
     kwargs: dict[str, Any] = {"timeout": schema.get("request_timeout", DEFAULT_REQUEST_TIMEOUT_S)}
     # ``command_timeout`` bounds one completion for both backends: a run://
-    # subprocess (below) and an HTTP response (a total wall-clock cap, since
-    # the client ``timeout`` above is only per socket read). Same field, same
-    # default, so a spec that already caps its subprocess caps its HTTP
-    # completions too.
+    # subprocess (below) and an HTTP response's model time (the client
+    # ``timeout`` above is only per socket read; a wait the provider asks
+    # for is added on top). Same field, same default, so a spec that
+    # already caps its subprocess caps its HTTP completions too.
     kwargs["completion_timeout"] = schema.get("command_timeout", openai.DEFAULT_SUBPROCESS_TIMEOUT)
     if max_rpm is not None:
         kwargs["max_rpm"] = max_rpm

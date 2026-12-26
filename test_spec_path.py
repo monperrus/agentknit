@@ -103,3 +103,110 @@ def test_cli_accepts_spec_path_flag() -> None:
     assert parsed.spec_path == "/tmp/spec.json"
     assert parsed.model == "some-model"
     assert parsed.task == ["do", "it"]
+
+
+# ── spec provenance: the file a session's spec was loaded from ──────────────
+
+def _session_from(schema, tmp_path, monkeypatch):
+    """A session started from *schema*, with its logs under tmp_path."""
+    import agentknit._core as core
+    monkeypatch.setattr(core, "LOG_BASE", tmp_path)
+    return core.init_session(schema)
+
+
+def test_loaded_spec_records_its_file(tmp_path) -> None:
+    """Known-positive: a spec read from a file carries that file's path."""
+    path = _write_spec(tmp_path)
+    schema = load_specification("deepseek-v4-flash-free", spec_path=str(path))
+    assert schema["_spec_path"] == str(path)
+
+
+def test_session_records_the_spec_file_and_the_cap(tmp_path, monkeypatch) -> None:
+    """Known-positive: the session keeps the file its spec came from and the
+    cap that spec sets, so an error inside a turn can name the file to edit."""
+    path = _write_spec(tmp_path)
+    schema = load_specification("deepseek-v4-flash-free", spec_path=str(path))
+    schema["command_timeout"] = 900
+
+    session = _session_from(schema, tmp_path, monkeypatch)
+
+    assert session["spec_path"] == str(path)
+    assert session["command_timeout"] == 900
+
+
+def test_in_memory_spec_has_no_file_and_the_default_cap(tmp_path, monkeypatch) -> None:
+    """Known-negative: a spec built in memory has no file to name, and the
+    cap is the default."""
+    monkeypatch.chdir(tmp_path)
+    schema = load_specification("unknown-model", "https://example.test/v1")
+    assert "_spec_path" not in schema
+
+    session = _session_from(schema, tmp_path, monkeypatch)
+
+    assert "spec_path" not in session
+    assert session["command_timeout"] == 300.0
+
+
+def test_spec_found_by_name_records_its_file(tmp_path, monkeypatch) -> None:
+    """Known-boundary: a spec found in the working directory by model name
+    is a file too, and is recorded like an explicit one."""
+    monkeypatch.chdir(tmp_path)
+    _write_spec(tmp_path, name="agent_spec_by-name-model.json")
+
+    schema = load_specification("by-name-model", "https://example.test/v1")
+
+    assert schema["_spec_path"] == str(tmp_path / "agent_spec_by-name-model.json")
+
+
+def test_restored_session_takes_the_file_of_the_spec_it_is_run_with(
+        tmp_path, monkeypatch) -> None:
+    """Known-boundary: a session restored with another spec reports that
+    spec's file and cap, the ones in effect now, not the ones it started with."""
+    import agentknit._core as core
+    monkeypatch.setattr(core, "LOG_BASE", tmp_path)
+    old = _write_spec(tmp_path, name="old.json")
+    new = _write_spec(tmp_path, name="new.json")
+    session = core.init_session(load_specification("m", spec_path=str(old)))
+    session["command_timeout"] = 300.0
+
+    schema = load_specification("m", spec_path=str(new))
+    schema["command_timeout"] = 600
+    restored = core.init_session(schema, session=session)
+
+    assert restored["spec_path"] == str(new)
+    assert restored["command_timeout"] == 600
+
+
+def test_restored_session_drops_a_file_the_new_spec_does_not_have(
+        tmp_path, monkeypatch) -> None:
+    """Known-negative: restored with an in-memory spec, the session no longer
+    names the file it was started from."""
+    import agentknit._core as core
+    monkeypatch.setattr(core, "LOG_BASE", tmp_path)
+    old = _write_spec(tmp_path)
+    session = core.init_session(load_specification("m", spec_path=str(old)))
+    assert session["spec_path"] == str(old)
+
+    restored = core.init_session({"model": "m", "endpoint": "https://e.test/v1",
+                                  "tool_specs": []}, session=session)
+
+    assert "spec_path" not in restored
+
+
+def test_session_start_log_names_the_spec_file_and_the_cap(tmp_path, monkeypatch) -> None:
+    """The session log records both, for whoever reads it after the fact."""
+    import json
+    path = _write_spec(tmp_path)
+    schema = load_specification("deepseek-v4-flash-free", spec_path=str(path))
+    schema["command_timeout"] = 900
+
+    session = _session_from(schema, tmp_path, monkeypatch)
+    core_log = session["log_path"]
+    # Lifecycle records are held back until the first record of substance.
+    import agentknit._core as core
+    core._log(session, {"type": "user", "msg": "hello"})
+    first = json.loads(core_log.read_text().splitlines()[0])
+
+    assert first["type"] == "session_start"
+    assert first["spec_path"] == str(path)
+    assert first["command_timeout"] == 900

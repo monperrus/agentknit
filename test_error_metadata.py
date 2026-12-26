@@ -122,7 +122,7 @@ def test_completion_timeout_error_names_the_retry_action(tmp_path) -> None:
     assert "1 retry" in text
     assert "5s waiting for the provider" in text
     assert "2 chars" in text
-    assert f"/c" in text
+    assert "/c" in text
     assert "--session error-test" in text
     record = json.loads(session["log_path"].read_text().splitlines()[-1])
     assert record["error_kind"] == "completion_timeout"
@@ -163,10 +163,16 @@ def test_completion_timeout_error_says_the_retry_action_once(tmp_path) -> None:
     assert text.count("Raise command_timeout") == 1
 
 
+def _timeout_error() -> CompletionTimeoutError:
+    """A completion timeout as the client raises it, wording included."""
+    from agentknit.openai_compat import _completion_timeout_error, _Deadline
+
+    return _completion_timeout_error(_Deadline(300.0))
+
+
 def _timeout_turn_text(tmp_path, *, non_interactive: bool) -> str:
     """Run a turn that times out and return the text of its error event."""
-    exc = CompletionTimeoutError("Completion exceeded the 300s cap (command_timeout)",
-                                 timeout=300.0)
+    exc = _timeout_error()
     session, events = _session(tmp_path)
     session["non_interactive"] = non_interactive
     _run_turn(_FailingClient(exc), "model", session, "hello")
@@ -178,7 +184,6 @@ def test_completion_timeout_error_gives_a_resume_command_to_paste(
     """Known-positive: the resume hint is the whole command, as the
     ``Resume:`` line prints it at the end of a one-shot run, not a bare
     flag the operator still has to complete."""
-    monkeypatch.delenv("AGENTKNIT_RESUME_COMMAND", raising=False)
     monkeypatch.setattr("agentknit._core.sys.argv",
                         ["/opt/bin/agentknit", "m", "do something"])
 
@@ -187,28 +192,10 @@ def test_completion_timeout_error_gives_a_resume_command_to_paste(
     assert "Resume with /opt/bin/agentknit m --session error-test to retry" in text
 
 
-def test_completion_timeout_error_resume_command_differs_from_the_end_of_run_hint(
-        tmp_path, monkeypatch) -> None:
-    """Known-boundary: the ``Resume:`` line at the end of a run honours
-    AGENTKNIT_RESUME_COMMAND, because a wrapper sets it to the command that
-    starts it. The error inside a turn does not: the variable is inherited
-    by every process the wrapper starts, so it can name a program other
-    than the one reporting the error. The error names the running program.
-    """
-    monkeypatch.setenv("AGENTKNIT_RESUME_COMMAND", "/opt/bin/agent-zen")
-    monkeypatch.setattr("agentknit._core.sys.argv", ["/opt/bin/agentknit", "m"])
-
-    text = _timeout_turn_text(tmp_path, non_interactive=True)
-
-    assert "/opt/bin/agent-zen" not in text
-    assert "/opt/bin/agentknit m --session error-test" in text
-
-
 def test_completion_timeout_error_in_repl_offers_both_ways_to_retry(
         tmp_path, monkeypatch) -> None:
     """Known-boundary: in a REPL the slash command comes first, and the
     resume command is the alternative for a later run."""
-    monkeypatch.delenv("AGENTKNIT_RESUME_COMMAND", raising=False)
     monkeypatch.setattr("agentknit._core.sys.argv", ["/opt/bin/agentknit", "m"])
 
     text = _timeout_turn_text(tmp_path, non_interactive=False)
@@ -216,15 +203,32 @@ def test_completion_timeout_error_in_repl_offers_both_ways_to_retry(
     assert "Retry with /c (same conversation, no new message), or resume with /opt/bin/agentknit m --session error-test." in text
 
 
-def test_completion_timeout_error_ignores_the_shell_resume_override(
+def test_completion_timeout_error_names_the_file_that_sets_the_cap(
         tmp_path, monkeypatch) -> None:
-    """Known-negative: a resume override exported by the shell this process
-    runs in (a wrapper's exported variable, a test runner) must not replace
-    the command that is actually running."""
-    monkeypatch.setenv("AGENTKNIT_RESUME_COMMAND", "/opt/bin/some-other-agent")
+    """Known-positive: the session was started from a spec file, so the
+    error names that file as the one to edit for ``command_timeout``."""
     monkeypatch.setattr("agentknit._core.sys.argv", ["/opt/bin/agentknit", "m"])
+    session, events = _session(tmp_path)
+    session["non_interactive"] = True
+    session["spec_path"] = "/etc/agentknit/agent_spec_m.json"
 
-    text = _timeout_turn_text(tmp_path, non_interactive=True)
+    _run_turn(_FailingClient(_timeout_error()), "model", session, "hello")
 
-    assert "/opt/bin/some-other-agent" not in text
-    assert "/opt/bin/agentknit m --session error-test" in text
+    text = next(d for t, d in events if t == "error")["text"]
+    assert ("Raise command_timeout in /etc/agentknit/agent_spec_m.json "
+            "if this model legitimately needs longer.") in text
+
+
+def test_completion_timeout_error_without_a_spec_file_names_no_file(
+        tmp_path, monkeypatch) -> None:
+    """Known-negative: a spec built in memory (a wrapper's dict, the default
+    spec) has no file to edit, so the error names none."""
+    monkeypatch.setattr("agentknit._core.sys.argv", ["/opt/bin/agentknit", "m"])
+    session, events = _session(tmp_path)
+    session["non_interactive"] = True
+
+    _run_turn(_FailingClient(_timeout_error()), "model", session, "hello")
+
+    text = next(d for t, d in events if t == "error")["text"]
+    assert "Raise command_timeout in the agent spec if this model legitimately needs longer." in text
+    assert ".json" not in text

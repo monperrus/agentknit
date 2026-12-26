@@ -75,6 +75,11 @@ _STALL_WATCHDOG_POLL_SECONDS = 1.0
 # 5xx answers (502 Bad Gateway, 503 overloaded, …) are usually a proxy hiccup
 # that clears in seconds: retry five times after the initial attempt, waiting
 # 5, 10, 20, 40, then 80 seconds (or the server's Retry-After when given).
+# The sentence a completion timeout ends with, saying where to raise the cap.
+# It starts with the full stop that ends the sentence before it, so the turn
+# error can swap it for one that names the spec file the session was started
+# from (see _core._completion_timeout_text).
+RAISE_CAP_HINT = ". Raise command_timeout in the agent spec if this model legitimately needs longer."
 _MAX_SERVER_ERROR_RETRIES = 5
 _SERVER_ERROR_INITIAL_DELAY_SECONDS = 5
 _RETRYABLE_STATUS_CODES = frozenset({500, 502, 503, 504, 529})
@@ -118,7 +123,7 @@ class StreamStallError(httpx.ReadTimeout):
 
 
 class _Deadline:
-    """Wall-clock budget for one model completion.
+    """Budget on the model time of one completion.
 
     ``command_timeout`` bounds a ``run://`` subprocess; the same field bounds
     an HTTP completion, which otherwise has no total bound at all: httpx's
@@ -175,8 +180,7 @@ def _completion_timeout_error(deadline: _Deadline | None, received: str = "",
         history.append(f"{waited:.0f}s waiting for the provider")
     trace = f" ({', '.join(history)})" if history else ""
     return CompletionTimeoutError(
-        f"{head}{trace}. Raise command_timeout in the agent spec if this "
-        f"model legitimately needs longer.",
+        f"{head}{trace}{RAISE_CAP_HINT}",
         timeout=timeout, received_chars=len(received), retries=retries,
         provider_wait_seconds=waited, budget_exhausted_before_send=before_send)
 
@@ -1195,10 +1199,11 @@ class OpenAI:
         self._auth_header = auth_header
         self._extra_headers = dict(extra_headers) if extra_headers else None
         self._timeout = timeout
-        # Wall-clock cap on one completion (the spec's ``command_timeout``,
-        # the same field that bounds a run:// subprocess). ``timeout`` above
-        # is per socket read and cannot bound a response that keeps
-        # trickling; None keeps the historical unbounded behaviour.
+        # Cap on the model time of one completion (the spec's
+        # ``command_timeout``, the same field that bounds a run://
+        # subprocess; a wait the provider asks for is added on top).
+        # ``timeout`` above is per socket read and cannot bound a response
+        # that keeps trickling; None keeps the historical unbounded behaviour.
         self._completion_timeout = completion_timeout
         # http2=True negotiates HTTP/2 with providers that offer it via ALPN
         # (all four in-use endpoints do) and falls back to HTTP/1.1

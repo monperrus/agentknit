@@ -34,6 +34,7 @@ def _session(tmp_path, endpoint: str = "https://api.example.test/v1") -> tuple[d
         "tool_dispatch": {},
         "session_id": "error-test",
         "cache_key": "error-test",
+        "model": "m",
         "endpoint": endpoint,
         "options": [],
         "streaming": False,
@@ -160,3 +161,70 @@ def test_completion_timeout_error_says_the_retry_action_once(tmp_path) -> None:
     assert text.count("/c") == 1
     assert text.count("--session") == 1
     assert text.count("Raise command_timeout") == 1
+
+
+def _timeout_turn_text(tmp_path, *, non_interactive: bool) -> str:
+    """Run a turn that times out and return the text of its error event."""
+    exc = CompletionTimeoutError("Completion exceeded the 300s cap (command_timeout)",
+                                 timeout=300.0)
+    session, events = _session(tmp_path)
+    session["non_interactive"] = non_interactive
+    _run_turn(_FailingClient(exc), "model", session, "hello")
+    return next(data for event_type, data in events if event_type == "error")["text"]
+
+
+def test_completion_timeout_error_gives_a_resume_command_to_paste(
+        tmp_path, monkeypatch) -> None:
+    """Known-positive: the resume hint is the whole command, as the
+    ``Resume:`` line prints it at the end of a one-shot run, not a bare
+    flag the operator still has to complete."""
+    monkeypatch.delenv("AGENTKNIT_RESUME_COMMAND", raising=False)
+    monkeypatch.setattr("agentknit._core.sys.argv",
+                        ["/opt/bin/agentknit", "m", "do something"])
+
+    text = _timeout_turn_text(tmp_path, non_interactive=True)
+
+    assert "Resume with /opt/bin/agentknit m --session error-test to retry" in text
+
+
+def test_completion_timeout_error_resume_command_differs_from_the_end_of_run_hint(
+        tmp_path, monkeypatch) -> None:
+    """Known-boundary: the ``Resume:`` line at the end of a run honours
+    AGENTKNIT_RESUME_COMMAND, because a wrapper sets it to the command that
+    starts it. The error inside a turn does not: the variable is inherited
+    by every process the wrapper starts, so it can name a program other
+    than the one reporting the error. The error names the running program.
+    """
+    monkeypatch.setenv("AGENTKNIT_RESUME_COMMAND", "/opt/bin/agent-zen")
+    monkeypatch.setattr("agentknit._core.sys.argv", ["/opt/bin/agentknit", "m"])
+
+    text = _timeout_turn_text(tmp_path, non_interactive=True)
+
+    assert "/opt/bin/agent-zen" not in text
+    assert "/opt/bin/agentknit m --session error-test" in text
+
+
+def test_completion_timeout_error_in_repl_offers_both_ways_to_retry(
+        tmp_path, monkeypatch) -> None:
+    """Known-boundary: in a REPL the slash command comes first, and the
+    resume command is the alternative for a later run."""
+    monkeypatch.delenv("AGENTKNIT_RESUME_COMMAND", raising=False)
+    monkeypatch.setattr("agentknit._core.sys.argv", ["/opt/bin/agentknit", "m"])
+
+    text = _timeout_turn_text(tmp_path, non_interactive=False)
+
+    assert "Retry with /c (same conversation, no new message), or resume with /opt/bin/agentknit m --session error-test." in text
+
+
+def test_completion_timeout_error_ignores_the_shell_resume_override(
+        tmp_path, monkeypatch) -> None:
+    """Known-negative: a resume override exported by the shell this process
+    runs in (a wrapper's exported variable, a test runner) must not replace
+    the command that is actually running."""
+    monkeypatch.setenv("AGENTKNIT_RESUME_COMMAND", "/opt/bin/some-other-agent")
+    monkeypatch.setattr("agentknit._core.sys.argv", ["/opt/bin/agentknit", "m"])
+
+    text = _timeout_turn_text(tmp_path, non_interactive=True)
+
+    assert "/opt/bin/some-other-agent" not in text
+    assert "/opt/bin/agentknit m --session error-test" in text

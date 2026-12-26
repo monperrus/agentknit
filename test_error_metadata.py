@@ -108,8 +108,8 @@ def test_completion_timeout_error_names_the_retry_action(tmp_path) -> None:
     """
     exc = CompletionTimeoutError(
         "Completion exceeded the 300s cap (command_timeout) after 2 chars "
-        "(1 retry, 5s waiting for the provider). To retry the same request: "
-        "/c in the REPL, or --session <id> on the command line.",
+        "(1 retry, 5s waiting for the provider). Raise command_timeout in "
+        "the agent spec if this model legitimately needs longer.",
         timeout=300.0, received_chars=2, retries=1, provider_wait_seconds=5.0)
     session, events = _session(tmp_path)
     session["non_interactive"] = False
@@ -141,3 +141,22 @@ def test_completion_timeout_error_in_one_shot_mode_names_the_session(tmp_path) -
     text = next(data for event_type, data in events if event_type == "error")["text"]
     assert "/c" not in text
     assert "--session error-test" in text
+
+
+def test_completion_timeout_error_says_the_retry_action_once(tmp_path) -> None:
+    """The exception and the turn error each used to give a retry
+    instruction, so the operator read the same advice twice."""
+    exc = CompletionTimeoutError(
+        "Completion exceeded the 300s cap (command_timeout) — the provider "
+        "did not finish the response in time. Raise command_timeout in the "
+        "agent spec if this model legitimately needs longer.",
+        timeout=300.0)
+    session, events = _session(tmp_path)
+    session["non_interactive"] = False
+
+    _run_turn(_FailingClient(exc), "model", session, "hello")
+
+    text = next(d for t, d in events if t == "error")["text"]
+    assert text.count("/c") == 1
+    assert text.count("--session") == 1
+    assert text.count("Raise command_timeout") == 1

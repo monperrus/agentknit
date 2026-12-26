@@ -4032,10 +4032,9 @@ def _completion_timeout_text(exc: CompletionTimeoutError, session: Session) -> s
     """The operator-facing text for a completion that hit ``command_timeout``.
 
     The exception says what happened (cap, text received, retries, provider
-    waits) and how to retry in general. This names the session, so the
-    retry instruction is one the operator can act on as is: ``/c`` in a
-    REPL, ``--session <id>`` for a one-shot run, where no slash command can
-    be typed.
+    waits) and how to raise the cap. This adds the one retry instruction,
+    for the way the session is run: ``/c`` in a REPL, ``--session <id>``
+    for a one-shot run, where no slash command can be typed.
     """
     session_id = session["session_id"]
     if session.get("non_interactive"):

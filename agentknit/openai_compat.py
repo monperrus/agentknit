@@ -175,9 +175,8 @@ def _completion_timeout_error(deadline: _Deadline | None, received: str = "",
         history.append(f"{waited:.0f}s waiting for the provider")
     trace = f" ({', '.join(history)})" if history else ""
     return CompletionTimeoutError(
-        f"{head}{trace}. To retry the same request: /c in the REPL, or "
-        f"--session <id> on the command line. Raise command_timeout in the "
-        f"agent spec if this model legitimately needs longer.",
+        f"{head}{trace}. Raise command_timeout in the agent spec if this "
+        f"model legitimately needs longer.",
         timeout=timeout, received_chars=len(received), retries=retries,
         provider_wait_seconds=waited, budget_exhausted_before_send=before_send)
 

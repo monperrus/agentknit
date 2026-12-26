@@ -230,7 +230,11 @@ def test_timeout_error_reports_retries_and_received_text(monkeypatch):
     text = str(err)
     assert "1 retry" in text
     assert "2 chars" in text
-    assert "/c" in text
+    # The retry instruction belongs to the turn error, which knows whether
+    # a slash command can be typed; the exception only says how to raise
+    # the cap.
+    assert "/c" not in text
+    assert "Raise command_timeout" in text
 
 
 def test_timeout_error_reports_provider_wait(monkeypatch):

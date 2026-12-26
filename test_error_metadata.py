@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import httpx
 
 from agentknit._core import _run_turn
-from agentknit.exceptions import RateLimitError
+from agentknit.exceptions import CompletionTimeoutError, RateLimitError
 
 
 class _FailingCompletions:
@@ -98,3 +98,46 @@ def test_provider_error_details_are_included_in_error_event(tmp_path) -> None:
     record = json.loads(session["log_path"].read_text().splitlines()[-1])
     assert record["error_code"] == "1305"
     assert record["error_message"] == "The service may be temporarily overloaded"
+
+
+def test_completion_timeout_error_names_the_retry_action(tmp_path) -> None:
+    """Known-positive: the timeout error says what happened and what to do.
+
+    The cap message alone left the operator with no retry trace and no next
+    step; the event text must carry both, and the log record its kind.
+    """
+    exc = CompletionTimeoutError(
+        "Completion exceeded the 300s cap (command_timeout) after 2 chars "
+        "(1 retry, 5s waiting for the provider). To retry the same request: "
+        "/c in the REPL, or --session <id> on the command line.",
+        timeout=300.0, received_chars=2, retries=1, provider_wait_seconds=5.0)
+    session, events = _session(tmp_path)
+    session["non_interactive"] = False
+
+    _run_turn(_FailingClient(exc), "model", session, "hello")
+
+    event = next(data for event_type, data in events if event_type == "error")
+    text = event["text"]
+    assert "1 retry" in text
+    assert "5s waiting for the provider" in text
+    assert "2 chars" in text
+    assert f"/c" in text
+    assert "--session error-test" in text
+    record = json.loads(session["log_path"].read_text().splitlines()[-1])
+    assert record["error_kind"] == "completion_timeout"
+    assert record["error"] == text
+
+
+def test_completion_timeout_error_in_one_shot_mode_names_the_session(tmp_path) -> None:
+    """Known-negative: without a REPL there is no /c to type, so the text
+    must not offer it."""
+    exc = CompletionTimeoutError("Completion exceeded the 300s cap (command_timeout)",
+                                 timeout=300.0)
+    session, events = _session(tmp_path)
+    session["non_interactive"] = True
+
+    _run_turn(_FailingClient(exc), "model", session, "hello")
+
+    text = next(data for event_type, data in events if event_type == "error")["text"]
+    assert "/c" not in text
+    assert "--session error-test" in text

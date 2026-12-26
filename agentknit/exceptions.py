@@ -84,13 +84,32 @@ class CompletionTimeoutError(AgentProbeError):
     """Raised when one model completion exceeds its wall-clock cap.
 
     The cap is the spec's ``command_timeout`` (the same field that bounds a
-    ``run://`` subprocess), applied to an HTTP completion as a total
-    deadline. Without it a streaming response that keeps trickling SSE lines
-    (or a non-streaming one that never returns) can hold a turn open
+    ``run://`` subprocess), applied to an HTTP completion as a deadline on
+    model time: a wait the provider asked for (429, quota window) extends
+    it. Without it a streaming response that keeps trickling SSE lines (or
+    a non-streaming one that never returns) can hold a turn open
     indefinitely: httpx's ``timeout`` is per socket read, and the SSE stall
     watchdog only fires on silence, so neither bounds the total duration.
+
+    The attributes say what happened before the error, so an operator can
+    tell a slow model from a provider that kept agentknit waiting:
+
+    * ``timeout``: the cap, in seconds.
+    * ``received_chars``: length of the text the model produced before it.
+    * ``retries``: requests sent again before the error (read timeout,
+      connect error, server error, rate limit, quota, stalled stream).
+    * ``provider_wait_seconds``: time spent in waits the provider asked for.
+    * ``budget_exhausted_before_send``: True when the cap was not reached
+      and a retry was dropped because its delay no longer fit the budget.
     """
 
-    def __init__(self, message: str, *, timeout: float) -> None:
+    def __init__(self, message: str, *, timeout: float,
+                 received_chars: int = 0, retries: int = 0,
+                 provider_wait_seconds: float = 0.0,
+                 budget_exhausted_before_send: bool = False) -> None:
         super().__init__(message)
         self.timeout = timeout
+        self.received_chars = received_chars
+        self.retries = retries
+        self.provider_wait_seconds = provider_wait_seconds
+        self.budget_exhausted_before_send = budget_exhausted_before_send

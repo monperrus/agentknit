@@ -168,3 +168,134 @@ def test_provider_wait_extends_the_deadline(monkeypatch):
     # The 5s provider wait was added to the budget, so the deadline is not
     # what stopped the loop.
     assert deadline.remaining() > 1.0
+
+
+class _RetryThenTrickleHandler(http.server.BaseHTTPRequestHandler):
+    """A 503, then a stream that emits one line and goes silent forever.
+
+    The 503 carries a Retry-After of 0s so the retry is immediate; the
+    handler records how many requests it saw.
+    """
+
+    protocol_version = "HTTP/1.1"
+    requests = 0
+
+    def do_POST(self) -> None:  # noqa: N802 — http.server's API
+        type(self).requests += 1
+        if type(self).requests == 1:
+            body = b'{"error": "upstream overloaded"}'
+            self.send_response(503)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("retry-after", "0")
+            # The client keeps the connection alive; a body it has not read
+            # would be parsed as the next request line.
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("transfer-encoding", "chunked")
+        self.end_headers()
+        chunk = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+        self.wfile.flush()
+        time.sleep(30)
+
+    def log_message(self, *args) -> None:  # noqa: D102 — silence the server
+        pass
+
+
+def test_timeout_error_reports_retries_and_received_text(monkeypatch):
+    """Known-positive: the error says what happened before the cap.
+
+    A retry that only printed to stdout left no trace once the turn failed;
+    the error must carry the retry count and how much text had arrived.
+    """
+    monkeypatch.setattr(openai_compat.time, "sleep", lambda _s: None)
+    base = _serve(_RetryThenTrickleHandler)
+    _RetryThenTrickleHandler.requests = 0
+    client = _client(base, completion_timeout=1.0)
+    with pytest.raises(CompletionTimeoutError) as excinfo:
+        client.chat.completions.create(
+            model="m", messages=[{"role": "user", "content": "hi"}],
+            on_content_delta=lambda _piece: None)
+    err = excinfo.value
+    assert err.retries == 1
+    assert err.received_chars == 2  # "hi"
+    assert err.provider_wait_seconds == 0.0
+    text = str(err)
+    assert "1 retry" in text
+    assert "2 chars" in text
+    assert "/c" in text
+
+
+def test_timeout_error_reports_provider_wait(monkeypatch):
+    """Boundary: a 429 wait is not model time, and the error says so.
+
+    The cap is 1s of model time; the provider then made agentknit wait 5s.
+    The error must report the wait separately, never as part of the cap.
+    """
+    monkeypatch.setattr(openai_compat.time, "sleep", lambda _s: None)
+    deadline = _Deadline(1.0)
+    client = _client("https://example.test/v1", completion_timeout=1.0)
+
+    class _Resp:
+        def __init__(self, status: int, headers: dict[str, str]) -> None:
+            self.status_code = status
+            self.headers = headers
+            self.text = ""
+            self.extensions: dict = {}
+
+        def read(self) -> None:
+            pass
+
+    calls = {"n": 0}
+
+    def _fake_send(request, stream=False):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _Resp(429, {"retry-after": "5"})
+        # The retry after the wait gets a 503 whose backoff delay (30s) no
+        # longer fits the budget that is left (6s): the loop stops there.
+        return _Resp(503, {"retry-after": "30"})
+
+    monkeypatch.setattr(client.chat.completions._client._http, "send", _fake_send)
+    monkeypatch.setattr(client.chat.completions._client._http, "build_request",
+                        lambda *a, **k: object())
+    # The 503 is read through the deadline watchdog, which needs a socket.
+    monkeypatch.setattr(openai_compat, "_response_socket", lambda _resp: None)
+    with pytest.raises(CompletionTimeoutError) as excinfo:
+        client.chat.completions._retry_post("https://x", {}, {}, deadline=deadline)
+    err = excinfo.value
+    assert err.provider_wait_seconds == 5.0
+    assert err.retries == 1
+    assert err.budget_exhausted_before_send is True
+    assert "5s waiting for the provider" in str(err)
+    assert calls["n"] == 2
+
+
+def test_retry_delay_that_does_not_fit_is_not_reported_as_exceeded_cap():
+    """Known-negative: a budget too small for the next retry delay is not a
+    completion that ran out of time — the error must not claim it was."""
+    deadline = _Deadline(10.0)
+    deadline.extend(-9.9)  # 0.1s left: the cap itself was not reached
+    with pytest.raises(CompletionTimeoutError) as excinfo:
+        openai_compat._check_deadline_budget(deadline, 60.0)
+    err = excinfo.value
+    assert err.budget_exhausted_before_send is True
+    assert "aborted before" in str(err)
+    assert "exceeded" not in str(err)
+
+
+def test_deadline_records_how_much_it_was_extended():
+    """The deadline remembers provider waits, so the error can tell model
+    time from time spent waiting for a rate-limit reset."""
+    deadline = _Deadline(10.0)
+    assert deadline.extended_by == 0.0
+    deadline.extend(4.0)
+    deadline.extend(3.5)
+    assert deadline.extended_by == 7.5

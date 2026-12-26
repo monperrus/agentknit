@@ -4028,6 +4028,24 @@ def _error_metadata(
     }
 
 
+def _completion_timeout_text(exc: CompletionTimeoutError, session: Session) -> str:
+    """The operator-facing text for a completion that hit ``command_timeout``.
+
+    The exception says what happened (cap, text received, retries, provider
+    waits) and how to retry in general. This names the session, so the
+    retry instruction is one the operator can act on as is: ``/c`` in a
+    REPL, ``--session <id>`` for a one-shot run, where no slash command can
+    be typed.
+    """
+    session_id = session["session_id"]
+    if session.get("non_interactive"):
+        retry = f"Resume with --session {session_id} to retry the same request"
+    else:
+        retry = (f"Retry with /c (same conversation, no new message), or resume "
+                 f"with --session {session_id}")
+    return f"{exc} {retry}."
+
+
 def _emit_and_log_error(
     session: Session,
     exc: BaseException,
@@ -5495,10 +5513,12 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                                         error_kind="content_filter")
                     return _session_result(session)
                 if isinstance(exc, CompletionTimeoutError):
-                    # One completion outlived its command_timeout cap. The
-                    # message already says what to do; retrying the identical
-                    # payload would only start another full-length wait.
-                    err = str(exc)
+                    # One completion outlived its command_timeout cap (or a
+                    # retry was dropped because its delay no longer fit the
+                    # budget). Retrying the identical payload automatically
+                    # would only start another full-length wait, so the
+                    # operator decides; the text says how.
+                    err = _completion_timeout_text(exc, session)
                     _emit_and_log_error(session, exc, err,
                                         f"\n{YEL}{err}{RESET}",
                                         client=client,

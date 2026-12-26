@@ -132,6 +132,10 @@ class _Deadline:
     def __init__(self, timeout: float) -> None:
         self.timeout = timeout
         self._at = time.monotonic() + timeout
+        # Retries and provider waits are not model time; they are counted
+        # here so a timeout error can say what happened before the cap.
+        self.retries = 0
+        self.extended_by = 0.0
 
     def remaining(self) -> float:
         return self._at - time.monotonic()
@@ -141,23 +145,53 @@ class _Deadline:
 
     def extend(self, seconds: float) -> None:
         self._at += seconds
+        if seconds > 0:
+            self.extended_by += seconds
 
 
-def _completion_timeout_error(deadline: _Deadline, received: str = "") -> CompletionTimeoutError:
-    """The error for a completion that outlived its ``command_timeout``."""
-    detail = f" after {len(received)} chars" if received else ""
+def _completion_timeout_error(deadline: _Deadline | None, received: str = "",
+                             *, before_send: bool = False) -> CompletionTimeoutError:
+    """The error for a completion that outlived its ``command_timeout``.
+
+    *received* is the text the model produced before the cap; *before_send*
+    marks a retry that was abandoned because its delay no longer fit the
+    budget — the cap itself was then not reached.
+    """
+    timeout = deadline.timeout if deadline is not None else 0.0
+    retries = deadline.retries if deadline is not None else 0
+    waited = deadline.extended_by if deadline is not None else 0.0
+    if before_send:
+        head = (f"Completion aborted before its request was sent: the "
+                f"{timeout:.0f}s budget (command_timeout) had too little "
+                f"left for the next retry delay")
+    else:
+        detail = f" after {len(received)} chars" if received else ""
+        head = (f"Completion exceeded the {timeout:.0f}s cap (command_timeout)"
+                f"{detail} — the provider did not finish the response in time")
+    history = []
+    if retries:
+        history.append(f"{retries} retr{'y' if retries == 1 else 'ies'}")
+    if waited > 0:
+        history.append(f"{waited:.0f}s waiting for the provider")
+    trace = f" ({', '.join(history)})" if history else ""
     return CompletionTimeoutError(
-        f"Completion exceeded the {deadline.timeout:.0f}s cap (command_timeout)"
-        f"{detail} — the provider did not finish the response in time. Raise "
-        f"command_timeout in the agent spec if this model legitimately needs "
-        f"longer.",
-        timeout=deadline.timeout)
+        f"{head}{trace}. To retry the same request: /c in the REPL, or "
+        f"--session <id> on the command line. Raise command_timeout in the "
+        f"agent spec if this model legitimately needs longer.",
+        timeout=timeout, received_chars=len(received), retries=retries,
+        provider_wait_seconds=waited, budget_exhausted_before_send=before_send)
+
+
+def _count_retry(deadline: _Deadline | None) -> None:
+    """Record one retry on *deadline*, so a later timeout error can report it."""
+    if deadline is not None:
+        deadline.retries += 1
 
 
 def _check_deadline_budget(deadline: _Deadline | None, delay: float = 0.0) -> None:
     """Raise if waiting *delay* more seconds would pass the completion deadline."""
     if deadline is not None and deadline.remaining() <= delay:
-        raise _completion_timeout_error(deadline)
+        raise _completion_timeout_error(deadline, before_send=delay > 0)
 
 
 def _read_body_under_deadline(resp: httpx.Response, deadline: _Deadline) -> None:
@@ -653,6 +687,7 @@ class _Completions:
                     raise
                 read_timeout_retries, delay = retry
                 _check_deadline_budget(deadline, delay)
+                _count_retry(deadline)
                 print(
                     f"  [read-timeout] request/stream timed out (no response or "
                     f"no SSE line for too long) — retry "
@@ -667,6 +702,7 @@ class _Completions:
                 connect_error_retries += 1
                 delay = _CONNECT_ERROR_INITIAL_DELAY_SECONDS * (2 ** (connect_error_retries - 1))
                 _check_deadline_budget(deadline, delay)
+                _count_retry(deadline)
                 print(
                     f"  [connect-error] {type(exc).__name__}: {exc} — retry "
                     f"{connect_error_retries}/{_MAX_CONNECT_ERROR_RETRIES} in {delay}s …",
@@ -683,6 +719,7 @@ class _Completions:
                 delay = (server_delay if server_delay is not None
                          else _SERVER_ERROR_INITIAL_DELAY_SECONDS * (2 ** (server_error_retries - 1)))
                 _check_deadline_budget(deadline, delay)
+                _count_retry(deadline)
                 print(
                     f"  [HTTP {resp.status_code}] transient server error — retry "
                     f"{server_error_retries}/{_MAX_SERVER_ERROR_RETRIES} in {delay:.0f}s …",
@@ -722,6 +759,7 @@ class _Completions:
                     # deadline past it so the retry-until-reset behaviour
                     # survives the completion cap.
                     deadline.extend(retry_429)
+                    _count_retry(deadline)
                 continue
             if resp.status_code == 403:
                 # A 403 is normally "not allowed", but Kimi's Coding Plan
@@ -741,6 +779,7 @@ class _Completions:
                                             body=resp.text)
                     if deadline is not None:
                         deadline.extend(retry_403)
+                        _count_retry(deadline)
                     continue
                 body = (resp.text or "").strip()
                 if retry_403 is not None or _QUOTA_DENIAL_RE.search(body):
@@ -976,6 +1015,7 @@ class _Completions:
                     assembled_reasoning + assembled_content) from None
             read_timeout_retries, delay = retry
             _check_deadline_budget(deadline, delay)
+            _count_retry(deadline)
             print(
                 f"  [read-timeout] stream stalled (no SSE line for "
                 f"{watchdog.stall_timeout:.0f}s) — retry "

@@ -5502,10 +5502,14 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                     # payload cannot help, and the raw JSON blob is useless to
                     # the operator: say what happened and what to do.
                     named = f" (label {label!r})" if label else ""
+                    if session.get("non_interactive"):
+                        # No slash command can be typed in one-shot mode.
+                        drop = "start a new session (run without --session)"
+                    else:
+                        drop = "run /clear to drop the flagged history"
                     err = (f"Content filter blocked the model's response{named}. "
                            f"The provider refused to return this completion; "
-                           f"rephrase the request or start a new session "
-                           f"(/new) to drop the flagged history.")
+                           f"rephrase the request, or {drop}.")
                     _emit_and_log_error(session, exc, err,
                                         f"\n{YEL}{err}{RESET}",
                                         client=client,

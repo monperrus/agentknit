@@ -110,3 +110,32 @@ def test_content_filter_error_is_actionable_and_logged(tmp_path) -> None:
     assert "chatcmpl-d37ddb6469e745fdaf4dda806d90f" not in event["text"]
     record = json.loads(session["log_path"].read_text().splitlines()[-1])
     assert record["error_kind"] == "content_filter"
+
+
+def test_content_filter_error_names_only_a_registered_command(tmp_path) -> None:
+    """Known-negative: the hint must not name a slash command that does not
+    exist (/new is not registered), and in one-shot mode it must not offer a
+    slash command at all."""
+    session, events = _session(tmp_path)
+    assert session["non_interactive"] is True
+
+    _run_turn(_FailingClient(_http_400(_AZURE_BODY)), "model", session, "hello")
+
+    text = next(d for t, d in events if t == "error")["text"]
+    assert "/new" not in text
+    assert "/clear" not in text
+    assert "rephrase" in text
+
+
+def test_content_filter_error_names_the_command_that_drops_history(tmp_path) -> None:
+    """Known-positive: in a REPL the hint names /clear, which is registered
+    and resets the message history."""
+    session, events = _session(tmp_path)
+    session["non_interactive"] = False
+
+    _run_turn(_FailingClient(_http_400(_AZURE_BODY)), "model", session, "hello")
+
+    text = next(d for t, d in events if t == "error")["text"]
+    assert "/clear" in text
+    assert "/new" not in text
+    assert "rephrase" in text

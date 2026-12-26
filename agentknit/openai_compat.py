@@ -583,9 +583,10 @@ class _Response:
         self.reasoning: str | None = None
 
 
-# Keys agentknit records on a message for itself: when it was appended and who
-# wrote it. Strict providers (Mistral) answer 422 for any key they do not know.
-_PRIVATE_MESSAGE_KEYS = frozenset({"ts", "sender"})
+# Keys agentknit records on a message for itself: when it was appended, who
+# wrote it, and that it is a compaction summary. Strict providers (Mistral)
+# answer 422 for any key they do not know.
+_PRIVATE_MESSAGE_KEYS = frozenset({"ts", "sender", "compacted_summary"})
 
 
 def wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

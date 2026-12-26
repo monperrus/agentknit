@@ -62,6 +62,8 @@ def test_turn_continues_on_the_compacted_history(tmp_path) -> None:
 
     assert res.final_reply == "done"
     assert any(m.get("compacted_summary") for m in session["messages"])
-    assert any(m.get("compacted_summary") for m in sent[-1])
+    # The tag stays in the history; a provider never sees it (Mistral: 422).
+    assert not any("compacted_summary" in m for m in sent[-1])
+    assert any(str(m.get("content", "")).startswith("SUMMARY") for m in sent[-1])
     assert "STEP2" in json.dumps(session["messages"])
     assert session["messages"][-1]["content"] == "done"

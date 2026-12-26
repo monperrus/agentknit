@@ -29,6 +29,10 @@ that modify agent behaviour. Currently supported options:
     extra_body fields. The `user` field (which also carries the cache key)
     is still sent as usual.
 
+  "exclude-user"
+    Skip sending the `user` field. Use this for providers (e.g. Mistral) that
+    reject it; `prompt_cache_key` is still sent as usual.
+
 No hardcoded provider URLs should be added to the framework code; use the
 options mechanism in the agent spec JSON instead.
 
@@ -4074,7 +4078,9 @@ def _complete(client: openai.OpenAI | SubprocessOpenAI, session: Session, **kwar
     request_params = session.get("request_params") or {}
     if "temperature" in request_params:
         kwargs["temperature"] = request_params["temperature"]
-    kwargs["user"] = session["cache_key"]
+    # "exclude-user" in the options: the provider (Mistral) rejects the field.
+    if "exclude-user" not in session.get("options", []):
+        kwargs["user"] = session["cache_key"]
     # Also done by the client; done here too so the durable request record
     # below, and an injected client, get exactly what the provider gets.
     kwargs["messages"] = wire_messages(kwargs.get("messages") or [])
@@ -5161,8 +5167,9 @@ def side_query(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Se
     structured = session["structured"]
     msgs = wire_messages(_side_query_messages(list(session["messages"]), question,
                                               structured, preamble))
-    kwargs: dict[str, Any] = dict(model=model, messages=msgs, temperature=0,
-                                  user=session["cache_key"])
+    kwargs: dict[str, Any] = dict(model=model, messages=msgs, temperature=0)
+    if "exclude-user" not in session.get("options", []):
+        kwargs["user"] = session["cache_key"]
     if structured:
         kwargs["tools"] = session["tools"]
         kwargs["tool_choice"] = "none"

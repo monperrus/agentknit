@@ -62,3 +62,13 @@ def test_a_turn_sends_no_timestamp_and_keeps_it_in_history(tmp_path: Any, monkey
     core.run_turn(client, "test/model", session, "hi")
     assert all("ts" not in m for m in client.requests[-1]["messages"])
     assert any("ts" in m for m in session["messages"])
+
+
+@pytest.mark.parametrize("options, sent", [([], True), (["exclude-user"], False)])
+def test_the_user_field_can_be_left_out(tmp_path: Any, monkeypatch: Any, options: list[str], sent: bool) -> None:
+    session = _session(tmp_path, monkeypatch)
+    session["options"] = options
+    client = _ScriptedClient([_text_response("ok"), _text_response("ok")])
+    core.run_turn(client, "test/model", session, "hi")
+    core.side_query(client, "test/model", session, "why?")
+    assert [bool(r.get("user")) for r in client.requests] == [sent, sent]

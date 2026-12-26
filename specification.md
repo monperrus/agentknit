@@ -251,6 +251,7 @@ String flags in the `options` array enable provider-specific workarounds:
 | Value | Effect |
 |---|---|
 | `"exclude-prompt_cache_key"` | Omits the `prompt_cache_key` field from `extra_body` in every API request.  Required for providers (e.g. NVIDIA NIM, Google's OpenAI-compatible endpoint) that reject unknown `extra_body` fields. |
+| `"exclude-user"` | Omits the `user` field from every API request.  Required for providers (e.g. Mistral) that reject it. |
 
 When the schema names an `inference_db` entry, that entry's own
 `options` array is merged in (the spec's values first, then the entry's not

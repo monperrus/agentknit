@@ -123,7 +123,7 @@ if TYPE_CHECKING:
     from .sandbox import ToolExecutor
 
 from . import openai_compat as openai
-from .openai_compat import SubprocessOpenAI
+from .openai_compat import SubprocessOpenAI, wire_messages
 
 from . import async_toolkit as _async_module
 from . import tool_library as _tool_module
@@ -4075,10 +4075,9 @@ def _complete(client: openai.OpenAI | SubprocessOpenAI, session: Session, **kwar
     if "temperature" in request_params:
         kwargs["temperature"] = request_params["temperature"]
     kwargs["user"] = session["cache_key"]
-    # A message's sender is agentknit's own record; the model reads it from
-    # the header in the content, and strict providers reject unknown keys.
-    if any("sender" in m for m in kwargs.get("messages") or []):
-        kwargs["messages"] = [{k: v for k, v in m.items() if k != "sender"} for m in kwargs["messages"]]
+    # Also done by the client; done here too so the durable request record
+    # below, and an injected client, get exactly what the provider gets.
+    kwargs["messages"] = wire_messages(kwargs.get("messages") or [])
     if session.get("max_output_tokens"):
         kwargs.setdefault("max_tokens", session["max_output_tokens"])
 
@@ -4324,7 +4323,7 @@ def _compact_once(
     # Give the model a chance to record important state as an assistant
     # message *before* the prefix is summarized away.  Failure here is
     # non-fatal — we still proceed to the summary phase.
-    pre_compaction_messages = list(prefix)
+    pre_compaction_messages = wire_messages(prefix)
     pre_compaction_messages.append({"role": "user", "content": _PRE_COMPACTION_PROMPT})
     request_started_at = time.monotonic()
     try:
@@ -4360,7 +4359,7 @@ def _compact_once(
         ]
 
     # ── Phase 2: summarize the (now augmented) prefix ───────────────────────
-    compaction_messages = list(prefix)
+    compaction_messages = wire_messages(prefix)
     compaction_messages.append({"role": "user", "content": _COMPACTION_PROMPT})
 
     request_started_at = time.monotonic()
@@ -5160,8 +5159,8 @@ def side_query(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Se
     ``purpose="side_query"``; by default the call is not accounted.
     """
     structured = session["structured"]
-    msgs = _side_query_messages(list(session["messages"]), question, structured,
-                                preamble)
+    msgs = wire_messages(_side_query_messages(list(session["messages"]), question,
+                                              structured, preamble))
     kwargs: dict[str, Any] = dict(model=model, messages=msgs, temperature=0,
                                   user=session["cache_key"])
     if structured:

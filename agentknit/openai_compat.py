@@ -582,6 +582,16 @@ class _Response:
         self.reasoning: str | None = None
 
 
+# Keys agentknit records on a message for itself: when it was appended and who
+# wrote it. Strict providers (Mistral) answer 422 for any key they do not know.
+_PRIVATE_MESSAGE_KEYS = frozenset({"ts", "sender"})
+
+
+def wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return *messages* without agentknit's private keys, as a provider gets them."""
+    return [{k: v for k, v in m.items() if k not in _PRIVATE_MESSAGE_KEYS} for m in messages]
+
+
 class _Completions:
     def __init__(self, client: "OpenAI") -> None:
         self._client = client
@@ -783,7 +793,7 @@ class _Completions:
                on_raw_response: "Callable[[Any], None] | None" = None,
                on_request_attempt: "Callable[[Any], None] | None" = None,
                on_rate_limit_wait: "Callable[..., None] | None" = None) -> _Response:
-        payload: dict[str, Any] = {"model": model, "messages": messages,
+        payload: dict[str, Any] = {"model": model, "messages": wire_messages(messages),
                          "temperature": temperature}
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
@@ -1148,7 +1158,7 @@ class _SubprocessCompletions:
                on_rate_limit_wait: "Callable[..., None] | None" = None) -> _Response:
         # No HTTP retry loop here — the subprocess binary owns its own
         # rate-limit handling, so on_rate_limit_wait is accepted but unused.
-        payload: dict[str, Any] = {"messages": messages, "temperature": temperature}
+        payload: dict[str, Any] = {"messages": wire_messages(messages), "temperature": temperature}
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
         # Strip run:// model identifiers so the binary uses its own default.

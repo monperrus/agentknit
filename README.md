@@ -929,6 +929,12 @@ or power loss killed: `recover-agent-sessions` reopens those. Same contract as
 Claude Code's `~/.claude/sessions/<pid>.json`.
 
 A session is resumed with ``--session <id>`` (CLI) or ``session_id=`` (SDK).
+The ``Resume:`` line printed at the end of a run, and the resume command in a
+completion timeout error, are built from the program that is running
+(``sys.argv[0]``): ``<program> --session <id>`` for a wrapper that pins its
+model, ``<program> <model> --session <id>`` for the ``agentknit`` CLI itself.
+No environment variable overrides the program: a wrapper runs agentknit
+in-process, so its own path is the command to resume with.
 Resume always continues on the endpoint the session was **created** on, not on
 whatever the current `--endpoint` / CLI default resolves to: the endpoint is
 recovered from the session's append-only logs (the earliest `session_start`

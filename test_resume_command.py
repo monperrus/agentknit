@@ -3,15 +3,6 @@ from __future__ import annotations
 import agentknit._core as core
 from agentknit._core import _build_resume_cmd, _is_framework_cli
 
-import pytest
-
-
-@pytest.fixture(autouse=True)
-def _no_resume_env(monkeypatch):
-    """Isolate tests from a developer/test-runner shell that exports
-    AGENTKNIT_RESUME_COMMAND (a supported wrapper override)."""
-    monkeypatch.delenv("AGENTKNIT_RESUME_COMMAND", raising=False)
-
 
 def test_resume_command_includes_model_for_framework_cli(monkeypatch):
     monkeypatch.setattr(core.sys, "argv", ["agent-probe"])
@@ -31,15 +22,18 @@ def test_resume_command_drops_model_for_wrapper_executable(monkeypatch):
     )
 
 
-def test_resume_command_uses_wrapper_override_without_model(monkeypatch):
-    monkeypatch.setattr(core.sys, "argv", ["unused"])
-    monkeypatch.setenv(
-        "AGENTKNIT_RESUME_COMMAND",
-        "/home/martin/bin/agent-deepseek-v4-flash-zen.py",
-    )
+def test_resume_command_ignores_a_resume_variable_in_the_shell(monkeypatch):
+    """Known-negative: no environment variable overrides the program.
+
+    A variable inherited from the shell (a wrapper's export, a test runner)
+    used to replace the running program; the command is now the program
+    that runs, whatever the environment holds.
+    """
+    monkeypatch.setattr(core.sys, "argv", ["/opt/bin/agent-glm-5.2.py"])
+    monkeypatch.setenv("AGENTKNIT_RESUME_COMMAND", "/opt/bin/agent-zen")
     assert (
-        _build_resume_cmd("/home/martin/bin/opencode-free-deepseek-v4-flash-completions.py", "cb2c8ce8e1c6")
-        == "/home/martin/bin/agent-deepseek-v4-flash-zen.py --session cb2c8ce8e1c6"
+        _build_resume_cmd("glm-5.2", "abc123")
+        == "/opt/bin/agent-glm-5.2.py --session abc123"
     )
 
 
@@ -64,22 +58,4 @@ def test_include_model_can_be_forced(monkeypatch):
     assert (
         _build_resume_cmd("test/model", "abc", include_model=False)
         == "agent-probe --session abc"
-    )
-
-
-def test_env_override_wins_over_include_model(monkeypatch):
-    monkeypatch.setenv("AGENTKNIT_RESUME_COMMAND", "/usr/local/bin/agent-zen")
-    assert _build_resume_cmd("m", "abc", include_model=True) == (
-        "/usr/local/bin/agent-zen --session abc"
-    )
-
-
-def test_env_override_is_honored_when_set(monkeypatch):
-    # The env var is a supported override: when present it must win, even if
-    # the surrounding shell (e.g. a wrapper-based test runner) defines it.
-    monkeypatch.setattr(core.sys, "argv", ["agent-probe"])
-    monkeypatch.setenv("AGENTKNIT_RESUME_COMMAND", "/opt/bin/agent-custom")
-    assert (
-        _build_resume_cmd("m", "abc")
-        == "/opt/bin/agent-custom --session abc"
     )

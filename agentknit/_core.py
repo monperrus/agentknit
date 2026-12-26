@@ -118,9 +118,7 @@ import traceback
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, TypeAlias, TypedDict, cast
 
@@ -4030,24 +4028,6 @@ def _error_metadata(
     }
 
 
-@contextmanager
-def _without_env(name: str) -> "Iterator[None]":
-    """Hide the environment variable *name* from the code inside the block.
-
-    The variable is restored on exit, also when the block raises. Reading
-    it through ``os.environ.get`` or ``os.getenv`` inside the block returns
-    ``None``; a lookup with ``os.environ[name]`` raises ``KeyError``.
-    """
-    missing = object()
-    previous = os.environ.get(name, missing)
-    os.environ.pop(name, None)
-    try:
-        yield
-    finally:
-        if previous is not missing:
-            os.environ[name] = str(previous)
-
-
 def _completion_timeout_text(exc: CompletionTimeoutError, session: Session) -> str:
     """The operator-facing text for a completion that hit ``command_timeout``.
 
@@ -4062,16 +4042,10 @@ def _completion_timeout_text(exc: CompletionTimeoutError, session: Session) -> s
     # may lack the model; the command then resumes on whatever the program
     # defaults to, which is what the operator started.
     model = session.get("model") or ""
-    # The running program is the command to resume with. The
-    # AGENTKNIT_RESUME_COMMAND override is not consulted here: a variable
-    # exported into this process by a wrapper or a test runner names a
-    # program that is not necessarily the one now reporting the error.
-    # _build_resume_cmd reads that variable first, so it is bypassed for
-    # this one call by a context manager that hides it.
-    with _without_env("AGENTKNIT_RESUME_COMMAND"):
-        resume_cmd = _build_resume_cmd(model, session_id,
-                                       default_program=sys.argv[0] if sys.argv else "",
-                                       include_model=None)
+    # The running program is the command to resume with.
+    resume_cmd = _build_resume_cmd(model, session_id,
+                                   default_program=sys.argv[0] if sys.argv else "",
+                                   include_model=None)
     resume_cmd = " ".join(resume_cmd.split())
     if session.get("non_interactive"):
         retry = f"Resume with {resume_cmd} to retry the same request"
@@ -6709,21 +6683,14 @@ def _build_resume_cmd(
 ) -> str:
     """Build the ``Resume: ...`` hint printed when a session ends.
 
-    Resolution order:
-
-    1. ``AGENTKNIT_RESUME_COMMAND`` — wrappers that need full control set it;
-       the value is used verbatim, with just ``--session`` appended.
-    2. The running executable (``sys.argv[0]``, or *default_program*).
-       The ``<model>`` argument is appended only when that executable is
-       the agentknit CLI itself; wrapper executables embed the model, so
-       their resume command is ``<executable> --session <id>``.
+    The command is the running executable (``sys.argv[0]``, or
+    *default_program*). The ``<model>`` argument is appended only when that
+    executable is the agentknit CLI itself; wrapper executables embed the
+    model, so their resume command is ``<executable> --session <id>``.
 
     *include_model* forces the decision (``True``/``False``) instead of
     deriving it from the program name.
     """
-    program = os.environ.get("AGENTKNIT_RESUME_COMMAND")
-    if program:
-        return f"{program} --session {session_id}"
     if default_program is None:
         default_program = sys.argv[0]
     if include_model is None:

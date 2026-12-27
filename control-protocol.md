@@ -249,6 +249,7 @@ the file as proof of nothing and resume the session instead.
 * No sender identity: a control message reaches the model without a sender
   header, as if the operator had typed it.
 * No size limit on `message` beyond what one line can hold.
+* No protocol version: a client cannot ask which requests the server knows.
 * No delivery guarantee across a restart of the session.
 * `busy` reflects `run_turn` only: a side question (`side_query`) running
   does not set it.

@@ -82,7 +82,8 @@ Every request is one line: a JSON object encoded in UTF-8 and terminated by
 `\n`. Every reply is one line in the same format. A connection may carry
 several requests in sequence; each one is answered before the next is read.
 
-Blank lines are ignored.
+Blank lines are ignored: a blank line gets no reply. A client that sends
+one and then waits for a reply waits until its own timeout.
 
 ### `send`
 
@@ -162,6 +163,7 @@ loop takes it from the inbox and runs it as a turn.
 | Session state when the message is queued | When it runs |
 |---|---|
 | Idle at the prompt of the interactive REPL | Within about a quarter of a second, as the next turn |
+| Idle in `agentknit-tui` | Within about half a second, as the next turn |
 | Busy in a turn | After the current turn ends, as the next turn |
 | Started with a task, or with a piped stdin task | Never: the process runs that one task and exits |
 | Driven by `run_async_repl` or a custom loop that does not poll | Never, unless the loop polls the inbox |
@@ -171,6 +173,10 @@ is the reference consumer. It polls the inbox before each prompt and, while
 idle at the prompt, four times a second; a message found is run as that
 turn's task, exactly as if it had been typed, and is echoed on the terminal
 as `[control] <message>`.
+
+`agentknit-tui` (a separate package) starts its session with the control
+socket on, unless the socket cannot be bound, and polls the inbox twice a
+second while idle and again at the end of each turn.
 
 A custom driver loop drains the inbox itself:
 

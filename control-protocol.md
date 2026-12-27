@@ -183,11 +183,15 @@ Reply:
 `busy` and `pending` are read from the session's memory on each request;
 nothing is cached and no file is read.
 
-The version is `1` for the protocol with `send`, `status`, `cancel` and
-`result`. A server that predates versions replies without `protocol`: a
-client should treat a missing `protocol` as older than `1` and use `send`
-and `status` only. The version changes when a request or a reply changes in
-a way an old client must notice.
+The version is `1` for the protocol with `send`, `status`, `cancel`,
+`result` and `stop`. A server that predates versions replies without
+`protocol`: a client should treat a missing `protocol` as older than `1`
+and use `send` and `status` only. The version changes when a request or a
+reply changes in a way an old client must notice. `stop` was added to
+version `1` without a new version: a client that sends `stop` to a server
+of the first releases of version `1` gets
+`{"ok": false, "error": "unknown cmd: 'stop'"}` and must take that answer
+as "this server cannot be stopped through the socket".
 
 ### `cancel`
 
@@ -467,8 +471,8 @@ the file as proof of nothing and resume the session instead.
   not run when the process ends is lost, and its id means nothing to the
   restarted session.
 * A server that predates version 1 answers `send` without `id` and does not
-  know `cancel` or `result`. A server that predates `stop` answers it with
-  `{"ok": false, "error": "unknown cmd: 'stop'"}`.
+  know `cancel` or `result`. A server of the first releases of version 1
+  answers `stop` with `{"ok": false, "error": "unknown cmd: 'stop'"}`.
 * `busy` reflects `run_turn` only: a side question (`side_query`) running
   does not set it.
 

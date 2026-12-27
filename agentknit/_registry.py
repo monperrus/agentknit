@@ -8,7 +8,14 @@ fleet census tools (pid -> session id, which the process arguments only carry
 on a resume).
 
     $AGENTKNIT_STATE_HOME/sessions/<pid>.json   (default ~/.local/state/agentknit)
-    {"pid", "procStart", "sessionId", "model", "cwd", "argv", "startedAt"}
+    {"pid", "procStart", "sessionId", "model", "cwd", "argv", "startedAt",
+     "journal", "controlSocket"}
+
+``journal`` is the path of the session's write-ahead journal, ``/dev/null`` for
+a session that has none (``--no-durable`` and no ``session_dir``).
+``controlSocket`` is the path of its control socket, written only while the
+session has one: a reader that finds it absent treats it as none (an older
+agentknit writes neither key).
 
 Headless sessions (``non_interactive``) are not registered: nothing reopens them.
 """
@@ -92,7 +99,12 @@ def register(session: Any) -> Path | None:
     path = sessions_dir() / f"{pid}.json"
     rec = {"pid": pid, "procStart": proc_start(pid), "sessionId": session["session_id"],
            "model": session.get("model"), "cwd": os.getcwd(), "argv": list(sys.argv),
-           "startedAt": int(time.time() * 1000)}
+           "startedAt": int(time.time() * 1000),
+           # The files a reader needs to reach the session, exact whatever the
+           # session_dir: a reader cannot derive them from the session id.
+           "journal": str(journal.path) if (journal := session.get("_journal")) else "/dev/null"}
+    if session.get("control_socket_enabled"):
+        rec["controlSocket"] = str(session["control_socket_path"])
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")

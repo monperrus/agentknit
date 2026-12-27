@@ -35,8 +35,9 @@ def _tty(monkeypatch: pytest.MonkeyPatch, on: bool) -> None:
 
 def _init(**kw):
     schema = load_specification(MODEL, ENDPOINT)
+    kw.setdefault("durable", False)
     with contextlib.redirect_stderr(io.StringIO()):
-        return _core.init_session(schema, durable=False, bare=True, **kw)
+        return _core.init_session(schema, bare=True, **kw)
 
 
 def test_register_writes_and_unregister_removes(state) -> None:
@@ -73,6 +74,46 @@ def test_session_without_terminal_does_not_register(state, monkeypatch) -> None:
     _tty(monkeypatch, False)
     _init()
     assert not state.exists()
+
+
+def _record(state) -> dict:
+    return json.loads((state / f"{os.getpid()}.json").read_text())
+
+
+@pytest.mark.parametrize("session_dir", [None, "given"])
+def test_record_names_the_journal_and_the_control_socket(state, monkeypatch, tmp_path,
+                                                         session_dir) -> None:
+    """Known-positive: both paths are exact, also for a session_dir a reader cannot derive."""
+    _tty(monkeypatch, True)
+    kw = {"session_dir": tmp_path / "sess"} if session_dir else {}
+    session = _init(durable=True, control_socket=True, **kw)
+    rec = _record(state)
+    assert rec["journal"] == str(session["_journal"].path)
+    assert rec["controlSocket"] == str(session["control_socket_path"])
+    assert Path(rec["controlSocket"]).exists()
+    if session_dir:
+        assert rec["journal"] == str(tmp_path / "sess" / "journal.jsonl")
+        assert rec["controlSocket"] == str(tmp_path / "sess" / "control.sock")
+
+
+@pytest.mark.parametrize("session_dir", [None, "given"])
+def test_record_without_a_control_socket_has_no_controlSocket(state, monkeypatch, tmp_path,
+                                                              session_dir) -> None:
+    """Known-negative: no socket, no key (a reader takes an absent key as none)."""
+    _tty(monkeypatch, True)
+    kw = {"session_dir": tmp_path / "sess"} if session_dir else {}
+    session = _init(durable=True, **kw)
+    rec = _record(state)
+    assert rec["journal"] == str(session["_journal"].path)
+    assert "controlSocket" not in rec
+
+
+def test_record_of_a_session_without_a_journal_names_dev_null(state, monkeypatch) -> None:
+    """Boundary: --no-durable and no session_dir, so the session has no journal."""
+    _tty(monkeypatch, True)
+    session = _init(durable=False)
+    assert session["_journal"] is None
+    assert _record(state)["journal"] == "/dev/null"
 
 
 def _dead_pid() -> int:

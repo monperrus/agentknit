@@ -941,7 +941,9 @@ whose tool started the shell, an in-process subagent's own included.
 While a terminal session runs (stdin and stdout are a tty, not
 `--non-interactive`), `$AGENTKNIT_STATE_HOME/sessions/<pid>.json` (default
 `~/.local/state/agentknit`) records it: `pid`, `procStart` (tells a reused pid
-apart), `sessionId`, `model`, `cwd`, `argv`, `startedAt`; the file is removed
+apart), `sessionId`, `model`, `cwd`, `argv`, `startedAt`, `journal` (the path
+of its write-ahead journal, `/dev/null` when it has none) and, while it has a
+control socket, `controlSocket` (the socket's path); the file is removed
 when the process exits. A record whose process is gone names a session a crash
 or power loss killed: `recover-agent-sessions` reopens those. The next
 terminal session that starts removes the records whose process is gone, so

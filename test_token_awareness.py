@@ -338,3 +338,70 @@ def test_resume_strips_warning_with_checkpoint_reminder() -> None:
     assert out[3]["content"] == "res"
     assert "context_window_reminder" not in out[3]["content"]
     assert "Token usage: 50/1000" in out[5]["content"]
+
+
+def _checkpoint_reply() -> _Message:
+    """A text-only reply written while the checkpoint reminder is pending."""
+    return _Message(role="assistant",
+                    content="## Task state\n\n**Objective:** the thing.\n\n"
+                            "**Next steps:** keep going.", tool_calls=None)
+
+
+def test_text_reply_while_reminder_pending_does_not_end_turn(monkeypatch) -> None:
+    """A text-only reply to the checkpoint reminder is not a final answer.
+
+    The reminder rides on a tool result and asks for progress notes "in
+    your next reply, then keep working".  A model that answers it with
+    text and no tool call used to end the turn there: the notes were
+    emitted as the final answer and the task stopped.  The turn now
+    continues, and the notes stay in the history as context.
+    """
+    t1 = _Message(role="assistant", content=None,
+                  tool_calls=[_FakeToolCall("c1", "read_file", '{"path": "a"}')])
+    done = _Message(role="assistant", content="done", tool_calls=None)
+    session, client = _run_scripted(
+        monkeypatch, [(t1, 95000), (_checkpoint_reply(), 96000), (done, 97000)])
+    assert session["messages"][-1]["content"] == "done"
+    assert any(m.get("role") == "assistant" and "## Task state" in (m.get("content") or "")
+               for m in session["messages"])
+    # Three model calls: the tool step, the notes, then the real answer.
+    assert len(client.requests) == 3
+    # The notes are not the final answer.
+    assert "## Task state" not in (session["messages"][-1]["content"] or "")
+
+
+def test_text_reply_while_reminder_pending_sends_notes_back_with_nudge(monkeypatch) -> None:
+    """The continuation request carries the notes and says to keep working."""
+    t1 = _Message(role="assistant", content=None,
+                  tool_calls=[_FakeToolCall("c1", "read_file", '{"path": "a"}')])
+    done = _Message(role="assistant", content="done", tool_calls=None)
+    session, client = _run_scripted(
+        monkeypatch, [(t1, 95000), (_checkpoint_reply(), 96000), (done, 97000)])
+    last_request = client.requests[-1]["messages"]
+    assert last_request[-2]["role"] == "assistant"
+    assert "## Task state" in last_request[-2]["content"]
+    assert last_request[-1]["role"] == "user"
+    assert "Continue the task now" in last_request[-1]["content"]
+
+
+def test_text_reply_without_pending_reminder_ends_turn(monkeypatch) -> None:
+    """Boundary: with no reminder pending, a text-only reply still ends the
+    turn (the final-answer path is unchanged)."""
+    done = _Message(role="assistant", content="done", tool_calls=None)
+    session, client = _run_scripted(monkeypatch, [(done, 35000)])
+    assert session["messages"][-1]["content"] == "done"
+    assert len(client.requests) == 1
+
+
+def test_text_reply_while_reminder_pending_continues_once(monkeypatch) -> None:
+    """The continuation fires once per reminder: a second text-only reply
+    ends the turn, so a model that keeps writing notes cannot loop."""
+    t1 = _Message(role="assistant", content=None,
+                  tool_calls=[_FakeToolCall("c1", "read_file", '{"path": "a"}')])
+    second = _Message(role="assistant", content="still notes", tool_calls=None)
+    session, client = _run_scripted(
+        monkeypatch, [(t1, 95000), (_checkpoint_reply(), 96000), (second, 97000)])
+    assert session["messages"][-1]["content"] == "still notes"
+    # Three model calls: the tool step, the notes, then the second text
+    # reply, which ends the turn as a normal final answer.
+    assert len(client.requests) == 3

@@ -69,7 +69,7 @@ Model-facing token awareness (see [Token Awareness in Coding Agents](https://www
 
 1. Session start: the system prompt gains `<budget:token_budget>{budget}</budget:token_budget>` plus a capacity-framed persistence instruction ("when it fills, agentknit automatically compacts … this is normal operation, not a deadline").
 2. After every Nth LLM call (default every call), the next tool-result message is suffixed with `<system_warning>Token usage: {prompt}/{budget}; {remaining} remaining</system_warning>` — Claude-API semantics, without creating extra messages.  Turns that end with a plain-text reply get nothing.
-3. When `remaining` crosses below `token_awareness_reminder_tokens` (edge-triggered), a `<context_window_reminder>` checkpoint protocol is appended once: write progress notes, keep working, compaction is normal.  It re-arms after remaining rises back above the threshold (post-compaction, the countdown re-opens naturally).
+3. When `remaining` crosses below `token_awareness_reminder_tokens` (edge-triggered), a `<context_window_reminder>` checkpoint protocol is appended once: write progress notes, keep working, compaction is normal.  It re-arms after remaining rises back above the threshold (post-compaction, the countdown re-opens naturally). A text-only reply that arrives while that reminder is unanswered is the notes, not a final answer: the turn does not end there. The notes stay in the history, a `checkpoint_notes` event (`text`) is emitted, and one user message asks the model to continue. A second text-only reply ends the turn as a normal final answer, so this cannot loop.
 
 | Field | Type | Required | Description |
 |---|---|---|---|

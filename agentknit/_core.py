@@ -276,6 +276,15 @@ _TOKEN_AWARENESS_REMINDER = (    "<context_window_reminder>\n"
     "</context_window_reminder>"
 )
 
+# Sent as a user message after a text-only reply to the checkpoint reminder:
+# the notes are recorded, and the task goes on (see _run_turn).
+_CHECKPOINT_CONTINUE = (
+    "<context_window_reminder>\n"
+    "Your progress notes are recorded. Continue the task now: call a tool "
+    "or finish it. Do not write the notes again.\n"
+    "</context_window_reminder>"
+)
+
 # Time awareness (model-facing): inject *measured* wall-clock timings into
 # the model's own context, so it works from a lived distribution of how long
 # things take in this repo on this machine instead of a trained-on prior
@@ -5477,9 +5486,14 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
     # Pending model-facing token-awareness injection (countdown + optional
     # checkpoint reminder), suffixed onto the next tool-result message.
     pending_ta: str | None = None
+    # True from the moment a checkpoint reminder is handed to the model until
+    # the notes it asks for are answered (by a tool call or a text reply).
+    # ``pending_ta`` cannot carry this: every completion overwrites it with
+    # the fresh countdown, which carries no reminder.
+    checkpoint_open = False
 
     def _with_pending_ta(text: str) -> str:
-        nonlocal pending_ta
+        nonlocal pending_ta, checkpoint_open
         # Time awareness: stamp the tool result with the measured span of
         # the call that produced it (nothing to stamp when no tool ran, e.g.
         # the malformed-arguments path).
@@ -5488,6 +5502,8 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
             text = f"{text}\n\n{timing}"
         if pending_ta:
             text = f"{text}\n\n{pending_ta}"
+            if "<context_window_reminder>" in pending_ta:
+                checkpoint_open = True
             pending_ta = None
         # Hook additionalContext rides the same suffix path (Claude-API
         # semantics: no extra messages, cache-friendly).  Async hooks'
@@ -5898,6 +5914,29 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                     continue
 
             text = (msg.content or "") if forced_final is None else forced_final
+
+            # ── checkpoint notes ─────────────────────────────────────────────────
+            # The checkpoint reminder rides on a tool result and asks for
+            # progress notes "in your next reply, then keep working".  A
+            # text-only reply that arrives while that reminder is unanswered
+            # is those notes, not a final answer: ending the turn here emitted
+            # them as the final answer and stopped the task.  Keep the notes
+            # in the history and ask once for the work to continue.  Once
+            # per reminder: a model that answers with text again ends the
+            # turn, so this cannot loop.
+            if (forced_final is None and checkpoint_open
+                    and not msg.tool_calls and text.strip()):
+                checkpoint_open = False
+                _append_message({"role": "assistant", "content": text,
+                                 "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds")})
+                _log(session, {"type": "assistant", "content": text,
+                               "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds")})
+                _emit(session, "checkpoint_notes", text=text.strip(),
+                      fmt=f"\n{DIM}{MAG}[checkpoint] progress notes recorded; continuing{RESET}")
+                _append_message({
+                    "role": "user", "content": _CHECKPOINT_CONTINUE,
+                    "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds")})
+                continue
 
             # ── inline JSON tool calls ───────────────────────────────────────────
             if not structured and forced_final is None:

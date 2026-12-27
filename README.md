@@ -909,6 +909,10 @@ snapshot saved before this feature lacks them, and restoring such a session
 just leaves the control socket disabled unless `control_socket=True` is
 passed again.
 
+The full protocol — every request and reply, the error replies, when a
+queued message runs, the socket's lifecycle and its limits — is specified in
+[control-protocol.md](control-protocol.md).
+
 ## Session identity in shells
 
 Every shell a tool starts (`exec_shell`, `nohup`/background executions) gets

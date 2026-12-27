@@ -1,6 +1,6 @@
 """Control socket: inject a message into a running session, or query status.
 
-See ``agentknit/_control.py`` and ``plan-control-socket.md``.
+See ``agentknit/_control.py`` and ``control-protocol.md``.
 """
 
 from __future__ import annotations

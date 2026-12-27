@@ -238,7 +238,7 @@ Reply:
 | `pending` | Queued, not yet taken from the inbox |
 | `running` | The turn that runs the message has started |
 | `done` | The turn ended without error |
-| `failed` | The turn raised an error or was interrupted; `error` says which |
+| `failed` | The turn ended on an error or was interrupted; `error` says which. An error the engine handles itself (API error, rate limit, content filter, context overflow, token budget, loop, missing cache proof) counts |
 | `cancelled` | Removed by `cancel` before it ran |
 | `unknown` | The server never accepted this id, or no longer remembers it |
 
@@ -306,11 +306,15 @@ message = poll_control_message(session)   # oldest queued message, or None
 if message is not None:
     report_control_result(session, message.id, "running")
     try:
-        run_turn(client, model, session, message.message, sender=message.sender)
+        result = run_turn(client, model, session, message.message, sender=message.sender)
     except Exception as error:
         report_control_result(session, message.id, "failed", str(error))
     else:
-        report_control_result(session, message.id, "done")
+        # The engine handles most errors itself: the result carries the error.
+        if result.error:
+            report_control_result(session, message.id, "failed", result.error)
+        else:
+            report_control_result(session, message.id, "done")
 ```
 
 `poll_control_message` returns the oldest queued message and removes it

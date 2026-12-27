@@ -7,12 +7,44 @@ from __future__ import annotations
 
 import json
 import socket
+import threading
+import time
+from pathlib import Path
+
 
 import agentknit
+import agentknit._core as _core
 from agentknit import (
     cancel_control_message, control_request, control_result, default_tool_spec, init_session,
-    poll_control_inbox, poll_control_message, report_control_result, send_control_message,
+    load_specification, poll_control_inbox, poll_control_message, report_control_result,
+    run_repl, send_control_message,
 )
+
+
+def _schema() -> dict:
+    return load_specification("test/model", "https://api.test/v1")
+
+
+def _wait_for_socket(session_dir: Path, timeout: float = 10.0) -> Path:
+    """Block until the REPL started in *session_dir* has bound its control socket."""
+    path = session_dir / "control.sock"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return path
+        time.sleep(0.01)
+    raise AssertionError(f"control socket {path} was never bound")
+
+
+def _await_result(path: Path, message_id: int, timeout: float = 10.0) -> dict:
+    """Poll ``result`` until the message leaves ``pending`` and ``running``."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        reply = control_result(path, message_id)
+        if reply["state"] not in ("pending", "running"):
+            return reply
+        time.sleep(0.01)
+    raise AssertionError(f"message {message_id} never finished: {reply}")
 
 
 def _session(tmp_path, **overrides):
@@ -244,3 +276,57 @@ def test_status_reports_the_protocol_version(tmp_path) -> None:
     from agentknit._control import PROTOCOL_VERSION
     session = _session(tmp_path)
     assert _status(session["control_socket_path"])["protocol"] == PROTOCOL_VERSION
+
+
+def test_repl_reports_a_failed_turn_as_failed(tmp_path, monkeypatch) -> None:
+    """A turn the engine ends on an error (no exception) is `failed`, not `done`.
+
+    The engine logs most API errors and returns instead of raising; the
+    driver must read the error off the result, or `result` says `done` for
+    a turn that produced no reply.
+    """
+    import io
+    from contextlib import redirect_stdout
+
+    from test_injected_client import RecordingOpenAI, _stub_completions, _type_lines
+
+    class FailingOpenAI(RecordingOpenAI):
+        def _complete(self, model, messages, **kwargs):
+            raise RuntimeError("upstream is down")
+
+    _stub_completions(monkeypatch)
+    # The REPL waits at its prompt until the control message wakes it; the
+    # typed "exit" then ends the session.  While the turn runs, select()
+    # reports an idle stdin so the REPL does not read that exit first.
+    stdin = _type_lines(monkeypatch, "exit\n")
+    typed = _core.select.select
+    idle = {"yes": True}
+
+    def _select(rlist, wlist, xlist, timeout=None):
+        if idle["yes"]:
+            return ([], [], [])
+        return typed(rlist, wlist, xlist, timeout)
+
+    monkeypatch.setattr(_core.select, "select", _select)
+    monkeypatch.setattr(_core, "REPL_WAKE_POLL_S", 0.01)
+    client = FailingOpenAI()
+    session_dir = tmp_path / "sess"
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        thread = threading.Thread(
+            target=lambda: run_repl(_schema(), client=client, session_dir=session_dir,
+                                    control_socket=True))
+        thread.start()
+        path = _wait_for_socket(session_dir)
+        message_id = send_control_message(path, "say hello")["id"]
+        outcome = _await_result(path, message_id)
+        # The REPL is back at its prompt: let it read the typed exit.
+        idle["yes"] = False
+        thread.join(timeout=20)
+    assert not thread.is_alive()
+    # The socket file is unlinked when the REPL exits: read the outcome
+    # before letting the thread end.
+    assert outcome == {
+        "ok": True, "id": message_id, "state": "failed",
+        "error": "API error: upstream is down",
+    }

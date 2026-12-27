@@ -892,7 +892,12 @@ send_control_message(socket_path, "status?", sender={"type": "peer", "name": "a1
 {"cmd": "status"}                          -> {"ok": true, "protocol": 1, "busy": false, "pending": 0, "session_id": "..."}
 {"cmd": "cancel", "id": 1}                 -> {"ok": true, "id": 1, "cancelled": true}
 {"cmd": "result", "id": 1}                 -> {"ok": true, "id": 1, "state": "done", "error": null}
+{"cmd": "result", "id": 2}                 -> {"ok": true, "id": 2, "state": "failed", "error": "API error: ..."}
 ```
+
+`done` means the turn ended without error. A turn the engine stops itself
+(API error, rate limit, content filter, context overflow, token budget,
+loop, missing cache proof) reports `failed` with the error text.
 
 Anything else (bad JSON, unknown `cmd`) gets `{"ok": false, "error": "..."}`;
 the connection stays open. `busy`/`pending`/`status` are read from in-memory

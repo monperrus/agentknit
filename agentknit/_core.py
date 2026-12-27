@@ -5577,7 +5577,7 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                                     f"\n{RED}Rate limited: {err}{RESET}",
                                     client=client, request_started_at=request_started_at,
                                     error_kind="rate_limit")
-                return _session_result(session)
+                return _session_result(session, f"Rate limited: {err}")
             except Exception as exc:
                 if _is_context_window_error(exc):
                     # The request never reached the model — the prompt exceeds
@@ -5605,7 +5605,8 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                           retries=context_overflow_retries,
                           fmt=f"\n{RED}Context window still exceeded after "
                               f"compaction; aborting turn.{RESET}")
-                    return _session_result(session)
+                    return _session_result(
+                        session, "Context window still exceeded after compaction")
                 label = _content_filter_label(exc)
                 if label is not None:
                     # The provider's safety filter refused the *response*
@@ -5627,7 +5628,7 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                                         client=client,
                                         request_started_at=request_started_at,
                                         error_kind="content_filter")
-                    return _session_result(session)
+                    return _session_result(session, err)
                 if isinstance(exc, CompletionTimeoutError):
                     # One completion outlived its command_timeout cap (or a
                     # retry was dropped because its delay no longer fit the
@@ -5640,11 +5641,11 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                                         client=client,
                                         request_started_at=request_started_at,
                                         error_kind="completion_timeout")
-                    return _session_result(session)
+                    return _session_result(session, err)
                 err = f"API error: {exc}"
                 _emit_and_log_error(session, exc, err, f"\n{RED}Error: {err}{RESET}",
                                     client=client, request_started_at=request_started_at)
-                return _session_result(session)
+                return _session_result(session, err)
             _check_cancelled()
             msg   = resp.choices[0].message
             context_overflow_retries = 0
@@ -5743,6 +5744,8 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                       raw_total=raw_total, cached_total=cached_total,
                       fmt=f"\n[stopped after exceeding {max_tokens:,} effective tokens "
                           f"(used {total_tokens:,} effective{raw_info})]")
+                token_limit_error = (f"Stopped after exceeding {max_tokens:,} effective "
+                                     f"tokens (used {total_tokens:,} effective)")
                 if not session["non_interactive"]:
                     try:
                         ans = input(f"Double the token budget to {max_tokens * 2:,}? [y/N] ").strip().lower()
@@ -5753,7 +5756,7 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                         max_tokens *= 2
                         print(f"{DIM}Token budget doubled to {max_tokens:,}{RESET}", file=sys.stderr)
                         continue
-                return _session_result(session)
+                return _session_result(session, token_limit_error)
 
             # Set when a step reducer ends the turn with a final reply.
             forced_final: str | None = None
@@ -5908,7 +5911,7 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                                                [str(call["name"]) for call in loop_step],
                                                _append_message)
                     if diagnostic is not None:
-                        return _session_result(session)
+                        return _session_result(session, diagnostic)
                 forced_final = _reduce_step(step_start)
                 if forced_final is None:
                     continue
@@ -5966,7 +5969,7 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                                                    [name for name, _args in calls],
                                                    _append_message)
                         if diagnostic is not None:
-                            return _session_result(session)
+                            return _session_result(session, diagnostic)
                     forced_final = _reduce_step(step_start)
                     if forced_final is None:
                         continue
@@ -6023,7 +6026,7 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
         err = str(exc)
         _emit_and_log_error(session, exc, err, f"\n{RED}Error: {err}{RESET}",
                             client=client)
-        return _session_result(session)
+        return _session_result(session, err)
     finally:
         # Durable: every exit path (final answer, error, interrupt) closes the
         # turn in the journal so replay knows where the turn ended.
@@ -6260,10 +6263,19 @@ class SessionResult:
     final_reply: str | None
     usage:       dict[str, Any]
     messages:    list[dict[str, Any]]
+    # Set when the turn ended on an error the engine handled itself (API
+    # error, rate limit, content filter, context overflow, token budget,
+    # loop, missing cache proof) instead of raising.  None otherwise.
+    error:       str | None = None
 
 
-def _session_result(session: Session) -> SessionResult:
-    """Build a SessionResult snapshot from the current session state."""
+def _session_result(session: Session, error: str | None = None) -> SessionResult:
+    """Build a SessionResult snapshot from the current session state.
+
+    *error* is the text of the error that ended the turn, when it ended on
+    one the engine handled itself; the drivers report it as the turn's
+    outcome (``failed`` on the control socket) instead of ``done``.
+    """
     final_reply: str | None = None
     for msg in reversed(session["messages"]):
         if msg.get("role") == "assistant" and msg.get("content"):
@@ -6274,6 +6286,7 @@ def _session_result(session: Session) -> SessionResult:
         final_reply = final_reply,
         usage       = dict(session["usage_totals"]),
         messages    = session["messages"],
+        error       = error,
     )
 
 
@@ -7075,7 +7088,7 @@ def _sync_repl_turn(
     # line is read by the next prompt instead of queueing behind the wait.
     _async_module.wait_interrupt_hook = _stdin_has_input
     try:
-        run_turn(client, model, session, t, sender=_control_sender(control))
+        result = run_turn(client, model, session, t, sender=_control_sender(control))
     except KeyboardInterrupt:
         print(f"\n{DIM}[interrupted]{RESET}")
         _report_control_outcome(session, control, "failed", "interrupted")
@@ -7084,10 +7097,20 @@ def _sync_repl_turn(
                             client=client)
         _report_control_outcome(session, control, "failed", str(exc))
     else:
-        _report_control_outcome(session, control, "done")
+        _report_control_outcome(session, control, *_outcome_of(result))
     finally:
         _async_module.wait_interrupt_hook = None
     _save_messages_snapshot(session)
+
+
+def _outcome_of(result: SessionResult) -> tuple[str, str | None]:
+    """``(state, error)`` for a turn that returned *result* without raising.
+
+    The engine handles most errors itself and returns a result that carries
+    the error text: that turn failed, it did not succeed.
+    """
+    error = getattr(result, "error", None)
+    return ("failed", error) if error else ("done", None)
 
 
 def _control_sender(control: ControlMessage | None) -> "dict[str, str] | None":
@@ -7123,8 +7146,8 @@ def _async_repl_turn(
             _collector.start()
             _interrupted = False
             try:
-                run_turn(client, model, session, _task,
-                         sender=_control_sender(control if _task is t else None))
+                result = run_turn(client, model, session, _task,
+                                  sender=_control_sender(control if _task is t else None))
             except KeyboardInterrupt:
                 print(f"\n{DIM}[interrupted]{RESET}")
                 _interrupted = True
@@ -7135,7 +7158,7 @@ def _async_repl_turn(
                 _report_control_outcome(session, control, "failed", str(exc))
             else:
                 if _task is t:
-                    _report_control_outcome(session, control, "done")
+                    _report_control_outcome(session, control, *_outcome_of(result))
             finally:
                 _collector.stop()
             _save_messages_snapshot(session)

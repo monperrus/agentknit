@@ -881,12 +881,16 @@ Wire format: newline-delimited JSON, one request per line, one reply per line.
 from agentknit import send_control_message
 
 send_control_message(socket_path, "say hello")
-# -> {"ok": True}
+# -> {"ok": True, "id": 1}
+send_control_message(socket_path, "status?", sender={"type": "peer", "name": "a1"})
+# -> {"ok": True, "id": 2}; the model reads "[agent session a1; ...]" above the message
 ```
 
 ```json
-{"cmd": "send", "message": "say hello"}    -> {"ok": true}
-{"cmd": "status"}                          -> {"ok": true, "busy": false, "pending": 0, "session_id": "..."}
+{"cmd": "send", "message": "say hello"}    -> {"ok": true, "id": 1}
+{"cmd": "status"}                          -> {"ok": true, "protocol": 1, "busy": false, "pending": 0, "session_id": "..."}
+{"cmd": "cancel", "id": 1}                 -> {"ok": true, "id": 1, "cancelled": true}
+{"cmd": "result", "id": 1}                 -> {"ok": true, "id": 1, "state": "done", "error": null}
 ```
 
 Anything else (bad JSON, unknown `cmd`) gets `{"ok": false, "error": "..."}`;
@@ -894,10 +898,11 @@ the connection stays open. `busy`/`pending`/`status` are read from in-memory
 state — no file I/O.
 
 A sent message sits in an in-process FIFO inbox until something drains it
-with `poll_control_inbox(session)`. The interactive CLI REPL is the reference
-consumer: it polls before each prompt, and while idle at the prompt, and runs
-a pending message as that turn's task, exactly as if typed. Nothing else
-drains the inbox automatically — a custom driver loop must poll it itself.
+with `poll_control_message(session)`. The interactive CLI REPL is the reference
+consumer: it polls before each prompt, and while idle at the prompt, runs a
+pending message as that turn's task with its sender, and reports the outcome
+to `result`. Nothing else drains the inbox automatically — a custom driver
+loop must poll it itself.
 
 Local only: a unix socket, `0600` permissions, no network exposure and no
 auth beyond filesystem ownership (mirrors `~/secrets/*`). Off by default —

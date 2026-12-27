@@ -154,7 +154,7 @@ from ._journal import (
     new_call_id,
     replay_journal,
 )
-from ._control import ControlServer, _control_socket_path
+from ._control import ControlMessage, ControlServer, _control_socket_path
 from . import _registry
 
 
@@ -3202,7 +3202,7 @@ class Session(TypedDict):
     # ControlServer is started on restore like step_reducer, not replayed.
     control_socket_enabled: NotRequired[bool]
     control_socket_path: NotRequired[Path]
-    _control_inbox: NotRequired["queue.Queue[str]"]
+    _control_inbox: NotRequired["queue.Queue[dict[str, Any]]"]
     _control_server: NotRequired["ControlServer | None"]
     _busy: NotRequired[bool]
 
@@ -5153,6 +5153,39 @@ def run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Sess
         _sigint_handler.session = None  # type: ignore[attr-defined]
 
 
+def poll_control_message(session: Session) -> ControlMessage | None:
+    """Pop one pending message from *session*'s control-socket inbox, FIFO.
+
+    Returns ``None`` when the control socket is disabled
+    (``control_socket=False`` at :func:`init_session`) or the inbox is
+    empty.  A message a ``cancel`` request removed while it waited is
+    skipped, and its outcome is recorded as cancelled.
+
+    The returned :class:`ControlMessage` carries the message's ``id`` (for
+    ``result`` requests), its ``message`` and its ``sender``.  A caller
+    drives the model with it exactly as if it had been typed, passing the
+    ``sender`` on to :func:`run_turn`, and reports the outcome with
+    :func:`report_control_result` (see the REPL loop in :func:`run_repl`,
+    the reference consumer).
+    """
+    inbox = session.get("_control_inbox")
+    if inbox is None:
+        return None
+    server = session.get("_control_server")
+    while True:
+        try:
+            entry: Any = inbox.get_nowait()
+        except queue.Empty:
+            return None
+        if isinstance(entry, str):  # a message queued before ids existed
+            entry = {"id": None, "message": entry, "sender": None}
+        if server is not None and server.is_cancelled(entry["id"]):
+            server.set_result(entry["id"], "cancelled")
+            continue
+        return ControlMessage(id=entry["id"], message=entry["message"],
+                              sender=entry.get("sender"))
+
+
 def poll_control_inbox(session: Session) -> str | None:
     """Pop one pending message from *session*'s control-socket inbox, FIFO.
 
@@ -5160,14 +5193,26 @@ def poll_control_inbox(session: Session) -> str | None:
     (``control_socket=False`` at :func:`init_session`) or the inbox is
     empty.  A caller drives the model with it exactly as if it were typed
     (see the REPL loop in :func:`run_repl`, the reference consumer).
+
+    The message's id and sender are dropped: a driver loop that can pass a
+    sender to :func:`run_turn` or report an outcome should read
+    :func:`poll_control_message` instead.
     """
-    inbox = session.get("_control_inbox")
-    if inbox is None:
-        return None
-    try:
-        return inbox.get_nowait()
-    except queue.Empty:
-        return None
+    message = poll_control_message(session)
+    return None if message is None else message.message
+
+
+def report_control_result(session: Session, message_id: int | None, state: str,
+                          error: str | None = None) -> None:
+    """Record the outcome of control message *message_id* for ``result`` requests.
+
+    *state* is ``running`` when the turn that runs the message starts, then
+    ``done`` when it ends without error or ``failed`` with *error* set.  Does
+    nothing when the socket is disabled or *message_id* is ``None``.
+    """
+    server = session.get("_control_server")
+    if server is not None and message_id is not None:
+        server.set_result(message_id, state, error)
 
 
 SIDE_QUERY_PREAMBLE = (
@@ -6934,6 +6979,7 @@ def _repl_loop_body(
     model: str,
     *,
     use_async_input: bool = False,
+    control: ControlMessage | None = None,
 ) -> None:
     """Run one REPL turn, optionally with async input queue.
 
@@ -6942,9 +6988,15 @@ def _repl_loop_body(
     and run as follow-up turns.  When False (the default) the turn runs
     synchronously with no background reader — simpler and immune to stdin
     races with tools that call ``input()``.
+
+    *control* is set when the turn runs a message taken from the control
+    socket's inbox: its sender heads the message for the model, and its
+    outcome is reported to the socket's ``result`` requests.
     """
     current_model = session.get("model", model)
     retried = False
+    if control is not None:
+        report_control_result(session, control.id, "running")
 
     def _retry_turn() -> None:
         nonlocal retried
@@ -6966,9 +7018,9 @@ def _repl_loop_body(
         t = f"{notice}\n\n{t}"
 
     if use_async_input:
-        _async_repl_turn(t, client, session, current_model)
+        _async_repl_turn(t, client, session, current_model, control=control)
     else:
-        _sync_repl_turn(t, client, session, current_model)
+        _sync_repl_turn(t, client, session, current_model, control=control)
 
 
 def _sync_repl_turn(
@@ -6976,21 +7028,39 @@ def _sync_repl_turn(
     client: openai.OpenAI | SubprocessOpenAI,
     session: Session,
     model: str,
+    *,
+    control: ControlMessage | None = None,
 ) -> None:
     """Run a single turn synchronously — no background reader thread."""
     # Typing a line cuts a blocking nohup_wait short so the turn ends and the
     # line is read by the next prompt instead of queueing behind the wait.
     _async_module.wait_interrupt_hook = _stdin_has_input
     try:
-        run_turn(client, model, session, t)
+        run_turn(client, model, session, t, sender=_control_sender(control))
     except KeyboardInterrupt:
         print(f"\n{DIM}[interrupted]{RESET}")
+        _report_control_outcome(session, control, "failed", "interrupted")
     except Exception as exc:
         _emit_and_log_error(session, exc, str(exc), f"\n{RED}Error: {exc}{RESET}",
                             client=client)
+        _report_control_outcome(session, control, "failed", str(exc))
+    else:
+        _report_control_outcome(session, control, "done")
     finally:
         _async_module.wait_interrupt_hook = None
     _save_messages_snapshot(session)
+
+
+def _control_sender(control: ControlMessage | None) -> "dict[str, str] | None":
+    """The ``sender`` argument ``run_turn`` takes for a control message."""
+    return None if control is None else control.sender
+
+
+def _report_control_outcome(session: Session, control: ControlMessage | None,
+                            state: str, error: str | None = None) -> None:
+    """Tell the control socket how the turn that ran *control* ended."""
+    if control is not None:
+        report_control_result(session, control.id, state, error)
 
 
 def _async_repl_turn(
@@ -6998,6 +7068,8 @@ def _async_repl_turn(
     client: openai.OpenAI | SubprocessOpenAI,
     session: Session,
     model: str,
+    *,
+    control: ControlMessage | None = None,
 ) -> None:
     """Run a turn with a background ``_InputCollector`` queuing keystrokes."""
     _collector = _InputCollector()
@@ -7012,13 +7084,19 @@ def _async_repl_turn(
             _collector.start()
             _interrupted = False
             try:
-                run_turn(client, model, session, _task)
+                run_turn(client, model, session, _task,
+                         sender=_control_sender(control if _task is t else None))
             except KeyboardInterrupt:
                 print(f"\n{DIM}[interrupted]{RESET}")
                 _interrupted = True
+                _report_control_outcome(session, control, "failed", "interrupted")
             except Exception as exc:
                 _emit_and_log_error(session, exc, str(exc), f"\n{RED}Error: {exc}{RESET}",
                                     client=client)
+                _report_control_outcome(session, control, "failed", str(exc))
+            else:
+                if _task is t:
+                    _report_control_outcome(session, control, "done")
             finally:
                 _collector.stop()
             _save_messages_snapshot(session)
@@ -7142,10 +7220,11 @@ def run_repl(
     print(f"{BOLD}{display_name}{RESET}  (type 'exit' to quit; {NEWLINE_HINT})\n")
     try:
         while True:
-            pending = poll_control_inbox(session)
+            pending = poll_control_message(session)
             if pending is not None:
-                print(f"{DIM}[control] {pending}{RESET}")
-                _repl_loop_body(pending, client, session, model, use_async_input=False)
+                print(f"{DIM}[control] {pending.message}{RESET}")
+                _repl_loop_body(pending.message, client, session, model,
+                                use_async_input=False, control=pending)
                 continue
             try:
                 t = read_repl_input(

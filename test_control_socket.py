@@ -9,7 +9,10 @@ import json
 import socket
 
 import agentknit
-from agentknit import default_tool_spec, init_session, poll_control_inbox, send_control_message
+from agentknit import (
+    cancel_control_message, control_request, control_result, default_tool_spec, init_session,
+    poll_control_inbox, poll_control_message, report_control_result, send_control_message,
+)
 
 
 def _session(tmp_path, **overrides):
@@ -24,14 +27,7 @@ def _session(tmp_path, **overrides):
 
 
 def _status(socket_path) -> dict:
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(5.0)
-    try:
-        sock.connect(str(socket_path))
-        sock.sendall(json.dumps({"cmd": "status"}).encode() + b"\n")
-        return json.loads(sock.recv(65536).decode())
-    finally:
-        sock.close()
+    return control_request(socket_path, {"cmd": "status"})
 
 
 def test_session_dir_socket_path(tmp_path) -> None:
@@ -44,7 +40,7 @@ def test_session_dir_socket_path(tmp_path) -> None:
 def test_send_while_idle_is_used_as_next_turn_task(tmp_path) -> None:
     session = _session(tmp_path)
     reply = send_control_message(session["control_socket_path"], "say hello")
-    assert reply == {"ok": True}
+    assert reply == {"ok": True, "id": 1}
     assert poll_control_inbox(session) == "say hello"
     assert poll_control_inbox(session) is None
 
@@ -55,7 +51,8 @@ def test_send_while_busy_is_queued_and_consumed_after(tmp_path) -> None:
     send_control_message(session["control_socket_path"], "queued task")
     # Not drained while busy — nobody polls mid-turn.
     st = _status(session["control_socket_path"])
-    assert st == {"ok": True, "busy": True, "pending": 1, "session_id": session["session_id"]}
+    assert st == {"ok": True, "protocol": 1, "busy": True, "pending": 1,
+                  "session_id": session["session_id"]}
     session["_busy"] = False
     assert poll_control_inbox(session) == "queued task"
 
@@ -63,7 +60,8 @@ def test_send_while_busy_is_queued_and_consumed_after(tmp_path) -> None:
 def test_status_idle_vs_busy(tmp_path) -> None:
     session = _session(tmp_path)
     assert _status(session["control_socket_path"]) == {
-        "ok": True, "busy": False, "pending": 0, "session_id": session["session_id"]}
+        "ok": True, "protocol": 1, "busy": False, "pending": 0,
+        "session_id": session["session_id"]}
     session["_busy"] = True
     assert _status(session["control_socket_path"])["busy"] is True
 
@@ -97,7 +95,7 @@ def test_bad_json_line_does_not_kill_the_socket(tmp_path) -> None:
     finally:
         sock.close()
     # The socket (and the accept loop) survived — a fresh connection still works.
-    assert send_control_message(session["control_socket_path"], "still alive") == {"ok": True}
+    assert send_control_message(session["control_socket_path"], "still alive") == {"ok": True, "id": 1}
     assert poll_control_inbox(session) == "still alive"
 
 
@@ -132,3 +130,117 @@ def test_control_socket_path_helper_mirrors_journal_path(tmp_path) -> None:
     default_path = _control_socket_path("owner_model", "sid123")
     assert str(default_path).endswith("owner_model/sid123_control.sock")
     assert default_path == agentknit.LOG_BASE / "owner_model" / "sid123_control.sock"
+
+
+def test_send_reply_carries_a_distinct_id_per_message(tmp_path) -> None:
+    session = _session(tmp_path)
+    path = session["control_socket_path"]
+    first = send_control_message(path, "first")
+    second = send_control_message(path, "second")
+    assert first["id"] != second["id"]
+    assert poll_control_message(session).id == first["id"]
+    assert poll_control_message(session).id == second["id"]
+
+
+def test_poll_control_message_returns_id_message_and_sender(tmp_path) -> None:
+    session = _session(tmp_path)
+    path = session["control_socket_path"]
+    send_control_message(path, "from the operator")
+    send_control_message(path, "from a peer", sender={"type": "peer", "name": "a1"})
+    operator = poll_control_message(session)
+    assert operator.id is not None
+    assert operator.message == "from the operator"
+    assert operator.sender is None
+    peer = poll_control_message(session)
+    assert peer.message == "from a peer"
+    # The wire's "type" is the "kind" run_turn takes.
+    assert peer.sender == {"kind": "peer", "name": "a1"}
+
+
+def test_send_with_an_invalid_sender_is_refused_and_queues_nothing(tmp_path) -> None:
+    session = _session(tmp_path)
+    path = session["control_socket_path"]
+    for sender, error in [
+        ({"type": "human", "name": "a1"}, "'sender.type' must be one of"),
+        ({"type": "peer"}, "'sender.name' must be a string"),
+        ("peer", "'sender' must be an object with 'type' and 'name'"),
+    ]:
+        reply = send_control_message(path, "x", sender=sender)
+        assert reply["ok"] is False, sender
+        assert reply["error"].startswith(error), sender
+    assert _status(path)["pending"] == 0
+    assert poll_control_inbox(session) is None
+
+
+def test_result_reports_the_message_lifecycle(tmp_path) -> None:
+    session = _session(tmp_path)
+    path = session["control_socket_path"]
+    message_id = send_control_message(path, "say hello")["id"]
+    assert control_result(path, message_id) == {
+        "ok": True, "id": message_id, "state": "pending", "error": None}
+    taken = poll_control_message(session)
+    report_control_result(session, taken.id, "running")
+    assert control_result(path, message_id)["state"] == "running"
+    report_control_result(session, taken.id, "done")
+    assert control_result(path, message_id) == {
+        "ok": True, "id": message_id, "state": "done", "error": None}
+    # A failed turn carries the error.
+    report_control_result(session, taken.id, "failed", "boom")
+    assert control_result(path, message_id) == {
+        "ok": True, "id": message_id, "state": "failed", "error": "boom"}
+
+
+def test_result_of_an_unknown_id_is_unknown(tmp_path) -> None:
+    session = _session(tmp_path)
+    path = session["control_socket_path"]
+    assert control_result(path, 999) == {"ok": True, "id": 999, "state": "unknown", "error": None}
+
+
+def test_cancel_drops_a_queued_message(tmp_path) -> None:
+    session = _session(tmp_path)
+    path = session["control_socket_path"]
+    session["_busy"] = True
+    dropped = send_control_message(path, "never mind")["id"]
+    kept = send_control_message(path, "still wanted")["id"]
+    assert cancel_control_message(path, dropped) == {"ok": True, "id": dropped, "cancelled": True}
+    assert _status(path)["pending"] == 1
+    assert control_result(path, dropped)["state"] == "cancelled"
+    session["_busy"] = False
+    # The cancelled message is skipped, the other one is delivered.
+    assert poll_control_inbox(session) == "still wanted"
+    assert poll_control_inbox(session) is None
+    assert control_result(path, kept)["state"] == "pending"
+
+
+def test_cancel_of_a_message_already_taken_does_nothing(tmp_path) -> None:
+    session = _session(tmp_path)
+    path = session["control_socket_path"]
+    message_id = send_control_message(path, "say hello")["id"]
+    taken = poll_control_message(session)
+    report_control_result(session, taken.id, "running")
+    assert cancel_control_message(path, message_id) == {
+        "ok": True, "id": message_id, "cancelled": False}
+    assert control_result(path, message_id)["state"] == "running"
+
+
+def test_cancel_twice_cancels_once(tmp_path) -> None:
+    session = _session(tmp_path)
+    path = session["control_socket_path"]
+    message_id = send_control_message(path, "never mind")["id"]
+    assert cancel_control_message(path, message_id)["cancelled"] is True
+    assert cancel_control_message(path, message_id)["cancelled"] is False
+
+
+def test_cancel_and_result_reject_a_non_integer_id(tmp_path) -> None:
+    session = _session(tmp_path)
+    path = session["control_socket_path"]
+    for cmd in ("cancel", "result"):
+        for bad_id in ("1", 1.5, True, None):
+            reply = control_request(path, {"cmd": cmd, "id": bad_id})
+            assert reply == {"ok": False, "error": "'id' must be an integer"}, (cmd, bad_id)
+
+
+def test_status_reports_the_protocol_version(tmp_path) -> None:
+    from agentknit._control import PROTOCOL_VERSION
+    session = _session(tmp_path)
+    assert _status(session["control_socket_path"])["protocol"] == PROTOCOL_VERSION

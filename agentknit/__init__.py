@@ -75,10 +75,16 @@ from ._core import (
     _is_context_window_error,
     _journal_path,
     poll_control_inbox,
+    poll_control_message,
+    report_control_result,
 )
 
 from ._control import (
+    ControlMessage,
     ControlServer,
+    cancel_control_message,
+    control_request,
+    control_result,
     send_control_message,
     _control_socket_path,
 )
@@ -189,7 +195,9 @@ __all__ = [
     "_is_context_window_error",
     "_journal_path",
     # control socket
-    "poll_control_inbox", "ControlServer", "send_control_message", "_control_socket_path",
+    "poll_control_inbox", "poll_control_message", "report_control_result",
+    "ControlMessage", "ControlServer", "send_control_message", "cancel_control_message",
+    "control_request", "control_result", "_control_socket_path",
     # durable recovery
     "DurableSink", "SessionJournal", "JournalState", "PendingToolCall", "KnownToolResult",
     "new_call_id", "replay_journal",

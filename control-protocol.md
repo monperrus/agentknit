@@ -17,7 +17,7 @@ code are corrected together.
 | Transport | Unix domain socket, `SOCK_STREAM` (`AF_UNIX`) |
 | Address | `<session_dir>/control.sock`, or `~/.local/share/agent_probe/<model>/<session_id>_control.sock` |
 | Encoding | One JSON object per line, UTF-8, terminated by `\n` |
-| Requests | `send`, `status` |
+| Requests | `send`, `status`, `cancel`, `result` |
 | Direction | A client sends a request line; the server answers one reply line |
 | Authentication | None: filesystem permissions on the socket file (`0600`) |
 | Network | None: the socket is never exposed on a network interface |
@@ -50,7 +50,7 @@ Once enabled, the session carries:
 |---|---|---|
 | `control_socket_enabled` | `bool` | The socket is on |
 | `control_socket_path` | `Path` | Where it is bound |
-| `_control_inbox` | `queue.Queue[str]` | Runtime only: pending messages, FIFO |
+| `_control_inbox` | `queue.Queue[dict]` | Runtime only: pending messages, FIFO; each holds `id`, `message` and `sender` |
 | `_control_server` | `ControlServer` | Runtime only: the server |
 | `_busy` | `bool` | Runtime only: a turn is running |
 
@@ -99,16 +99,52 @@ Request:
 |---|---|---|
 | `cmd` | string | Must be `"send"` |
 | `message` | string | The message, used verbatim as a turn's task |
+| `sender` | object or `null`, optional | Who wrote the message when it is not the operator; see below |
 
 Reply on success:
 
 ```json
-{"ok": true}
+{"ok": true, "id": 7}
 ```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ok` | `bool` | `true`: the message is queued |
+| `id` | `int` | The message's id, for `cancel` and `result` |
 
 The message is appended to the session's in-memory inbox. `{"ok": true}`
 means *queued*, not *delivered to the model* and not *started*: see
 [Delivery](#delivery).
+
+Ids start at `1` and increase by one for each message the server accepts.
+They are not reused within one server, and a restarted session starts again
+at `1`.
+
+#### `sender`
+
+Without `sender`, the message reaches the model as if the operator had
+typed it. With it, the model reads a line above the message saying who
+wrote it:
+
+```json
+{"cmd": "send", "message": "status?", "sender": {"type": "supervisor", "name": "kimi-k3"}}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `sender.type` | string | One of `supervisor`, `launcher`, `peer`, `hook` |
+| `sender.name` | string | A name for the sender, used in the header |
+
+| `type` | Header the model reads |
+|---|---|
+| `supervisor` | `[supervisor <name>, answering in the operator's place; not typed by the operator]` |
+| `launcher` | `[launcher <name>; not typed by the operator]` |
+| `peer` | `[agent session <name>; not typed by the operator]` |
+| `hook` | `[<name>, automated; not typed by the operator]` |
+
+`human` is not an accepted `type`: a message from the operator is sent
+without `sender`. A `sender` that is not an object with a valid `type` and
+a string `name` is refused and nothing is queued.
 
 ### `status`
 
@@ -123,18 +159,95 @@ Request:
 Reply:
 
 ```json
-{"ok": true, "busy": false, "pending": 0, "session_id": "3762aa54ac3d"}
+{"ok": true, "protocol": 1, "busy": false, "pending": 0, "session_id": "3762aa54ac3d"}
 ```
 
 | Field | Type | Meaning |
 |---|---|---|
 | `ok` | `bool` | Always `true` for `status` |
+| `protocol` | `int` | The protocol version the server speaks; currently `1` |
 | `busy` | `bool` | A turn (`run_turn`) is running |
-| `pending` | `int` | Messages queued and not yet taken from the inbox |
+| `pending` | `int` | Messages queued and not yet taken from the inbox, not counting cancelled ones |
 | `session_id` | string | The session the socket serves |
 
 `busy` and `pending` are read from the session's memory on each request;
 nothing is cached and no file is read.
+
+The version is `1` for the protocol with `send`, `status`, `cancel` and
+`result`. A server that predates versions replies without `protocol`: a
+client should treat a missing `protocol` as older than `1` and use `send`
+and `status` only. The version changes when a request or a reply changes in
+a way an old client must notice.
+
+### `cancel`
+
+Drops a message that is still waiting in the inbox. It changes nothing
+else.
+
+Request:
+
+```json
+{"cmd": "cancel", "id": 7}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `cmd` | string | Must be `"cancel"` |
+| `id` | `int` | The id from a `send` reply |
+
+Reply:
+
+```json
+{"ok": true, "id": 7, "cancelled": true}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `cancelled` | `bool` | `true`: the message was waiting and will not run |
+
+`cancelled` is `false` when the message was already taken from the inbox,
+whatever became of it since, or when the id is unknown. A turn that is
+running is never interrupted and a message that ran is not undone.
+
+A cancelled message is skipped when its turn would have come, so the
+messages behind it are delivered sooner. Its `result` is `cancelled`.
+
+### `result`
+
+Reports what became of a message. It changes nothing.
+
+Request:
+
+```json
+{"cmd": "result", "id": 7}
+```
+
+Reply:
+
+```json
+{"ok": true, "id": 7, "state": "done", "error": null}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `state` | string | One of the states below |
+| `error` | string or `null` | Why the turn failed, when `state` is `failed` |
+
+| `state` | Meaning |
+|---|---|
+| `pending` | Queued, not yet taken from the inbox |
+| `running` | The turn that runs the message has started |
+| `done` | The turn ended without error |
+| `failed` | The turn raised an error or was interrupted; `error` says which |
+| `cancelled` | Removed by `cancel` before it ran |
+| `unknown` | The server never accepted this id, or no longer remembers it |
+
+`done` means the turn ended without error, not that the model did what the
+message asked: the reply itself is in the session's messages.
+
+The server keeps the outcome of the last 1000 messages that finished
+running or were cancelled. The outcome of a message still waiting is never
+dropped. An older id reports `unknown`.
 
 ### Errors
 
@@ -151,6 +264,10 @@ A request that cannot be served gets a reply with `ok` set to `false`:
 | The JSON value is not an object | `request must be a JSON object` |
 | `cmd` is missing or unknown | `unknown cmd: <repr of the value>` |
 | `send` without a string `message` | `'message' must be a string` |
+| `send` with a `sender` that is not an object | `'sender' must be an object with 'type' and 'name'` |
+| `send` with a `sender.type` that is not one of the four types | `'sender.type' must be one of supervisor, launcher, peer, hook` |
+| `send` with a `sender.name` that is not a string | `'sender.name' must be a string` |
+| `cancel` or `result` without an integer `id` | `'id' must be an integer` |
 
 The connection stays open after an error: the client may send another
 request on it.
@@ -171,26 +288,52 @@ loop takes it from the inbox and runs it as a turn.
 The interactive REPL (`run_repl`, the default mode of the `agentknit` CLI)
 is the reference consumer. It polls the inbox before each prompt and, while
 idle at the prompt, four times a second; a message found is run as that
-turn's task, exactly as if it had been typed, and is echoed on the terminal
-as `[control] <message>`.
+turn's task, under its sender header when it has one, and is echoed on the
+terminal as `[control] <message>`. The REPL reports each message's outcome,
+so `result` follows it from `pending` to `done` or `failed`.
 
 `agentknit-tui` (a separate package) starts its session with the control
 socket on, unless the socket cannot be bound, and polls the inbox twice a
-second while idle and again at the end of each turn.
+second while idle and again at the end of each turn. It runs a message
+under its sender header and reports its outcome as the REPL does.
 
 A custom driver loop drains the inbox itself:
 
 ```python
-from agentknit import poll_control_inbox
+from agentknit import poll_control_message, report_control_result, run_turn
 
-message = poll_control_inbox(session)   # oldest queued message, or None
+message = poll_control_message(session)   # oldest queued message, or None
 if message is not None:
-    run_turn(client, model, session, message)
+    report_control_result(session, message.id, "running")
+    try:
+        run_turn(client, model, session, message.message, sender=message.sender)
+    except Exception as error:
+        report_control_result(session, message.id, "failed", str(error))
+    else:
+        report_control_result(session, message.id, "done")
 ```
 
-`poll_control_inbox` returns the oldest queued message and removes it from
-the inbox, or `None` when the inbox is empty or the socket is disabled. It
-never blocks.
+`poll_control_message` returns the oldest queued message and removes it
+from the inbox, or `None` when the inbox is empty or the socket is
+disabled. It never blocks. The message it returns has three fields:
+
+| Field | Meaning |
+|---|---|
+| `id` | The message's id, to pass to `report_control_result` |
+| `message` | The text, used as the turn's task |
+| `sender` | `None`, or `{"kind": ..., "name": ...}` to pass to `run_turn(sender=)` |
+
+A message removed by `cancel` while it waited is skipped by
+`poll_control_message`, and its outcome is recorded as `cancelled` without
+the caller doing anything.
+
+A driver loop that reports outcomes lets a client follow its message with
+`result`. One that does not leaves the outcome at `pending` for the client,
+even after the turn ran.
+
+`poll_control_inbox(session)` is the older reader: it returns the message
+text alone and drops the id and the sender, so the model gets no header and
+no outcome can be reported. It still works.
 
 Messages are delivered in the order they were queued. A message taken from
 the inbox is gone: if the turn that runs it fails, or the process dies
@@ -201,21 +344,30 @@ a turn is running, and it cannot interrupt a turn.
 
 ## Client
 
-`agentknit.send_control_message(socket_path, message, timeout=5.0)` connects,
-sends one `send` request and returns the reply as a dict. It raises
-`OSError` (`ConnectionRefusedError`, `FileNotFoundError`, `PermissionError`,
-`socket.timeout`) when no server answers; it does not return an error reply
-in that case.
+Each helper opens the socket, sends one request and returns the reply as a
+dict. Each raises `OSError` (`ConnectionRefusedError`,
+`FileNotFoundError`, `PermissionError`, `socket.timeout`) when no server
+answers; an error reply from the server is returned as is, so check `ok`.
+
+| Helper | Request |
+|---|---|
+| `send_control_message(socket_path, message, sender=None, timeout=5.0)` | `send` |
+| `cancel_control_message(socket_path, message_id, timeout=5.0)` | `cancel` |
+| `control_result(socket_path, message_id, timeout=5.0)` | `result` |
+| `control_request(socket_path, request, timeout=5.0)` | Any request, given as a dict |
 
 ```python
-from agentknit import send_control_message
+from agentknit import control_request, control_result, send_control_message
 
-reply = send_control_message("~/.local/share/agent_probe/m/m_123_control.sock", "say hello")
-assert reply == {"ok": True}
+path = "~/.local/share/agent_probe/m/m_123_control.sock"
+assert control_request(path, {"cmd": "status"})["protocol"] == 1
+message_id = send_control_message(path, "say hello")["id"]
+send_control_message(path, "status?", sender={"type": "peer", "name": "a1"})["id"]
+assert control_result(path, message_id)["state"] in ("pending", "running", "done")
 ```
 
-There is no client helper for `status`: open the socket and write the
-request line as the tests do ([`test_control_socket.py`](test_control_socket.py)).
+`send_control_message` takes the sender as on the wire, with `type` and
+`name`.
 
 ## Lifecycle
 
@@ -243,14 +395,18 @@ the file as proof of nothing and resume the session instead.
 
 ## Limits
 
-* No acknowledgement of delivery: `status` shows `pending` going down, but
-  nothing reports whether the turn succeeded.
-* No way to cancel, interrupt or reorder a queued message.
-* No sender identity: a control message reaches the model without a sender
-  header, as if the operator had typed it.
+* `result` reports whether the turn ended in an error, not whether the
+  model did what the message asked.
+* `cancel` removes a message that has not started; it cannot interrupt a
+  running turn, and queued messages cannot be reordered.
+* A sender is a declared name, not an authenticated identity: any process
+  that can open the socket may name any sender.
 * No size limit on `message` beyond what one line can hold.
-* No protocol version: a client cannot ask which requests the server knows.
-* No delivery guarantee across a restart of the session.
+* No delivery guarantee across a restart of the session: a message that has
+  not run when the process ends is lost, and its id means nothing to the
+  restarted session.
+* A server that predates version 1 answers `send` without `id` and does not
+  know `cancel` or `result`.
 * `busy` reflects `run_turn` only: a side question (`side_query`) running
   does not set it.
 

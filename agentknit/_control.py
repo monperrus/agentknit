@@ -207,7 +207,9 @@ class ControlServer:
         if inbox is None:
             return 0
         with self._lock:
-            return max(0, inbox.qsize() - len(self._cancelled))
+            # `inbox` comes out of an untyped dict, so `qsize()` is `Any` to
+            # mypy; the subtraction is plain int arithmetic at run time.
+            return int(max(0, inbox.qsize() - len(self._cancelled)))
 
     def is_cancelled(self, message_id: "int | None") -> bool:
         """True when a ``cancel`` removed the still-queued message *message_id*."""

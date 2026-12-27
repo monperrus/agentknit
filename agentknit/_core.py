@@ -202,11 +202,26 @@ def _agentknit_commit() -> str:
     except Exception:
         return "unknown"
 
+# Context window assumed when the agent spec names none: the denominator of
+# the token-awareness countdown and, since the compaction trigger defaults to
+# a share of it, the ceiling compaction paces against.  400,000 covers the
+# large-context endpoints agentknit is driven against; a spec's
+# `context_window` or the `--context-window` CLI flag wins over this.
+DEFAULT_CONTEXT_WINDOW = 400_000
+
+# Where compaction starts when neither the spec nor the caller names a
+# `compaction_trigger_tokens`: this share of the context window (the spec's
+# own, else DEFAULT_CONTEXT_WINDOW).  A fixed floor would compact a
+# 400,000-token window at a quarter full; a share keeps the two knobs
+# consistent for any window.
+DEFAULT_COMPACTION_TRIGGER_SHARE = 0.80
+
 # Compaction threshold: chosen conservatively so it works across arbitrary
 # endpoints (many models still have 128K–200K context windows).  For
 # large-context models (1M+) this may trigger earlier than necessary; raise
 # it in the agent spec or via compaction_trigger_tokens=….
-DEFAULT_COMPACTION_TRIGGER_TOKENS = 100_000
+DEFAULT_COMPACTION_TRIGGER_TOKENS = int(DEFAULT_CONTEXT_WINDOW
+                                        * DEFAULT_COMPACTION_TRIGGER_SHARE)
 DEFAULT_COMPACTION_TARGET_TOKENS = 20_000
 DEFAULT_COMPACTION_KEEP_LAST_TURNS = 2
 
@@ -3659,12 +3674,18 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
         token_awareness_enabled if token_awareness_enabled is not None
         else schema.get("token_awareness_enabled", True)
     )
+    # The compaction trigger the schema names none: a share of the window the
+    # schema names (else DEFAULT_CONTEXT_WINDOW), so a spec that only declares
+    # `context_window` still compacts relative to its own size.
+    _default_trigger = int(
+        (schema.get("context_window") or DEFAULT_CONTEXT_WINDOW)
+        * DEFAULT_COMPACTION_TRIGGER_SHARE)
     ta_budget = (
         token_awareness_budget_tokens if token_awareness_budget_tokens is not None
         else schema.get("token_awareness_budget_tokens")
         or schema.get("context_window")
         or (compaction_trigger_tokens if compaction_trigger_tokens is not None
-            else schema.get("compaction_trigger_tokens", DEFAULT_COMPACTION_TRIGGER_TOKENS))
+            else schema.get("compaction_trigger_tokens", _default_trigger))
     )
     ta_reminder = (
         token_awareness_reminder_tokens if token_awareness_reminder_tokens is not None
@@ -3779,7 +3800,9 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
         ),
         "compaction_trigger_tokens": (
             compaction_trigger_tokens if compaction_trigger_tokens is not None
-            else schema.get("compaction_trigger_tokens", DEFAULT_COMPACTION_TRIGGER_TOKENS)
+            else schema.get("compaction_trigger_tokens")
+            or int((schema.get("context_window") or DEFAULT_CONTEXT_WINDOW)
+                   * DEFAULT_COMPACTION_TRIGGER_SHARE)
         ),
         "compaction_target_tokens": (
             compaction_target_tokens if compaction_target_tokens is not None

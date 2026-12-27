@@ -95,10 +95,12 @@ def test_system_prompt_declares_budget_by_default(monkeypatch) -> None:
     schema = load_specification(MODEL, ENDPOINT)
     session = _core.init_session(schema, durable=False)
     sys_msg = session["messages"][0]["content"]
-    assert "<budget:token_budget>100000</budget:token_budget>" in sys_msg
+    assert (f"<budget:token_budget>"
+            f"{_core.DEFAULT_COMPACTION_TRIGGER_TOKENS}</budget:token_budget>") in sys_msg
     assert "normal operation, not a deadline" in sys_msg
     assert session["token_awareness_enabled"] is True
-    assert session["token_awareness_budget_tokens"] == 100_000
+    assert (session["token_awareness_budget_tokens"]
+            == _core.DEFAULT_COMPACTION_TRIGGER_TOKENS)
     assert session["token_awareness_reminder_tokens"] == 6144
 
 
@@ -123,7 +125,8 @@ def test_countdown_injected_after_tool_call_exact_numbers(monkeypatch) -> None:
                         tool_calls=[_FakeToolCall("c1", "read_file",
                                                   '{"path": "x"}')])
     done_msg = _Message(role="assistant", content="done", tool_calls=None)
-    session, _ = _run_scripted(monkeypatch, [(tool_msg, 35000), (done_msg, 36000)])
+    session, _ = _run_scripted(monkeypatch, [(tool_msg, 35000), (done_msg, 36000)],
+                               token_awareness_budget_tokens=100_000)
     tool_results = [m for m in session["messages"] if m.get("role") == "tool"]
     assert len(tool_results) == 1
     assert ("<system_warning>Token usage: 35000/100000; 65000 remaining"
@@ -149,7 +152,8 @@ def test_reminder_fires_once_on_threshold_crossing(monkeypatch) -> None:
                   tool_calls=[_FakeToolCall("c2", "read_file", '{"path": "b"}')])
     done = _Message(role="assistant", content="done", tool_calls=None)
     session, _ = _run_scripted(
-        monkeypatch, [(t1, 95000), (t2, 96000), (done, 97000)])
+        monkeypatch, [(t1, 95000), (t2, 96000), (done, 97000)],
+        token_awareness_budget_tokens=100_000)
     tool_results = [m for m in session["messages"] if m.get("role") == "tool"]
     assert len(tool_results) == 2
     assert "context_window_reminder" in tool_results[0]["content"]
@@ -193,7 +197,8 @@ def test_update_every_skips_calls(monkeypatch) -> None:
         for i in range(1, 4)
     ]
     msgs.append((_Message(role="assistant", content="done", tool_calls=None), 4000))
-    session, _ = _run_scripted(monkeypatch, msgs, token_awareness_update_every=3)
+    session, _ = _run_scripted(monkeypatch, msgs, token_awareness_update_every=3,
+                               token_awareness_budget_tokens=100_000)
     tool_results = [m for m in session["messages"] if m.get("role") == "tool"]
     assert len(tool_results) == 3
     assert "<system_warning>" not in tool_results[0]["content"]
@@ -234,6 +239,7 @@ def test_token_budget_event_and_usage_log(monkeypatch, tmp_path) -> None:
     with contextlib.redirect_stdout(io.StringIO()), \
          contextlib.redirect_stderr(io.StringIO()):
         session = _core.init_session(schema, non_interactive=True, durable=False,
+                                     token_awareness_budget_tokens=100_000,
                                      on_event=lambda et, d: events.append((et, d)))
         _core.run_turn(client, MODEL, session, "do the thing")
     budget_events = [d for et, d in events if et == "token_budget"]
@@ -259,7 +265,8 @@ def test_old_session_dict_backfilled_on_restore(monkeypatch) -> None:
         del session[k]
     restored = _core.init_session(schema, session=session, durable=False)
     assert restored["token_awareness_enabled"] is True
-    assert restored["token_awareness_budget_tokens"] == 100000
+    assert (restored["token_awareness_budget_tokens"]
+            == _core.DEFAULT_COMPACTION_TRIGGER_TOKENS)
     assert restored["token_awareness_reminder_tokens"] == 6144
     assert restored["token_awareness_update_every"] == 1
 
@@ -360,7 +367,8 @@ def test_text_reply_while_reminder_pending_does_not_end_turn(monkeypatch) -> Non
                   tool_calls=[_FakeToolCall("c1", "read_file", '{"path": "a"}')])
     done = _Message(role="assistant", content="done", tool_calls=None)
     session, client = _run_scripted(
-        monkeypatch, [(t1, 95000), (_checkpoint_reply(), 96000), (done, 97000)])
+        monkeypatch, [(t1, 95000), (_checkpoint_reply(), 96000), (done, 97000)],
+        token_awareness_budget_tokens=100_000)
     assert session["messages"][-1]["content"] == "done"
     assert any(m.get("role") == "assistant" and "## Task state" in (m.get("content") or "")
                for m in session["messages"])
@@ -376,7 +384,8 @@ def test_text_reply_while_reminder_pending_sends_notes_back_with_nudge(monkeypat
                   tool_calls=[_FakeToolCall("c1", "read_file", '{"path": "a"}')])
     done = _Message(role="assistant", content="done", tool_calls=None)
     session, client = _run_scripted(
-        monkeypatch, [(t1, 95000), (_checkpoint_reply(), 96000), (done, 97000)])
+        monkeypatch, [(t1, 95000), (_checkpoint_reply(), 96000), (done, 97000)],
+        token_awareness_budget_tokens=100_000)
     last_request = client.requests[-1]["messages"]
     assert last_request[-2]["role"] == "assistant"
     assert "## Task state" in last_request[-2]["content"]
@@ -400,7 +409,8 @@ def test_text_reply_while_reminder_pending_continues_once(monkeypatch) -> None:
                   tool_calls=[_FakeToolCall("c1", "read_file", '{"path": "a"}')])
     second = _Message(role="assistant", content="still notes", tool_calls=None)
     session, client = _run_scripted(
-        monkeypatch, [(t1, 95000), (_checkpoint_reply(), 96000), (second, 97000)])
+        monkeypatch, [(t1, 95000), (_checkpoint_reply(), 96000), (second, 97000)],
+        token_awareness_budget_tokens=100_000)
     assert session["messages"][-1]["content"] == "still notes"
     # Three model calls: the tool step, the notes, then the second text
     # reply, which ends the turn as a normal final answer.

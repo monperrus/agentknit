@@ -893,6 +893,7 @@ send_control_message(socket_path, "status?", sender={"type": "peer", "name": "a1
 {"cmd": "cancel", "id": 1}                 -> {"ok": true, "id": 1, "cancelled": true}
 {"cmd": "result", "id": 1}                 -> {"ok": true, "id": 1, "state": "done", "error": null}
 {"cmd": "result", "id": 2}                 -> {"ok": true, "id": 2, "state": "failed", "error": "API error: ..."}
+{"cmd": "stop"}                            -> {"ok": true}; the interactive REPL then exits as `exit` does
 ```
 
 `done` means the turn ended without error. A turn the engine stops itself
@@ -908,7 +909,9 @@ with `poll_control_message(session)`. The interactive CLI REPL is the reference
 consumer: it polls before each prompt, and while idle at the prompt, runs a
 pending message as that turn's task with its sender, and reports the outcome
 to `result`. Nothing else drains the inbox automatically — a custom driver
-loop must poll it itself.
+loop must poll it itself. `stop` ends the REPL the same way: the server only
+sets a flag, which the REPL checks between turns and while idle, so a running
+turn is never interrupted.
 
 Local only: a unix socket, `0600` permissions, no network exposure and no
 auth beyond filesystem ownership (mirrors `~/secrets/*`). Off by default —
@@ -940,7 +943,9 @@ While a terminal session runs (stdin and stdout are a tty, not
 `~/.local/state/agentknit`) records it: `pid`, `procStart` (tells a reused pid
 apart), `sessionId`, `model`, `cwd`, `argv`, `startedAt`; the file is removed
 when the process exits. A record whose process is gone names a session a crash
-or power loss killed: `recover-agent-sessions` reopens those. Same contract as
+or power loss killed: `recover-agent-sessions` reopens those. The next
+terminal session that starts removes the records whose process is gone, so
+a crashed session is not listed forever. Same contract as
 Claude Code's `~/.claude/sessions/<pid>.json`.
 
 A session is resumed with ``--session <id>`` (CLI) or ``session_id=`` (SDK).
@@ -948,6 +953,8 @@ The ``Resume:`` line printed at the end of a run, and the resume command in a
 completion timeout error, are built from the program that is running
 (``sys.argv[0]``): ``<program> --session <id>`` for a wrapper that pins its
 model, ``<program> <model> --session <id>`` for the ``agentknit`` CLI itself.
+A session that ran with the control socket gets ``--control-socket`` appended,
+so the resumed session has a socket again.
 No environment variable overrides the program: a wrapper runs agentknit
 in-process, so its own path is the command to resume with.
 Resume always continues on the endpoint the session was **created** on, not on

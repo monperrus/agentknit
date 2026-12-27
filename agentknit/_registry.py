@@ -40,13 +40,54 @@ def proc_start(pid: int) -> str | None:
     return stat.rsplit(")", 1)[1].split()[19]
 
 
+def prune_dead() -> int:
+    """Remove the records whose process is gone; returns how many.
+
+    A record outlives its session when the process crashes, is killed or
+    loses power: only a normal exit removes it. Such a record is proof that
+    the session is no longer running, so the next session that starts
+    removes it, and the readers of the registry (``recover-agent-sessions``,
+    fleet census tools) stop listing a session that is gone.
+
+    A record is dead when its pid has no process, or has one that started at
+    another time (a reused pid). A record with no ``procStart``, or one that
+    cannot be read, is not proof of anything and is left alone. Never raises.
+    """
+    removed = 0
+    try:
+        records = sorted(sessions_dir().glob("*.json"))
+    except OSError:
+        return 0
+    for path in records:
+        try:
+            rec = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or not rec.get("procStart"):
+            continue
+        pid = rec.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            continue
+        if proc_start(pid) == str(rec["procStart"]):
+            continue  # the process still runs: a live session
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        removed += 1
+    return removed
+
+
 def register(session: Any) -> Path | None:
     """Write (or rewrite, when this process starts another session) the record of *session*.
 
-    Never raises: the registry must not get in a session's way."""
+    First removes the records of sessions whose process is gone
+    (:func:`prune_dead`). Never raises: the registry must not get in a
+    session's way."""
     global _registered
     if session.get("non_interactive") or not session.get("session_id"):
         return None
+    prune_dead()
     pid = os.getpid()
     path = sessions_dir() / f"{pid}.json"
     rec = {"pid": pid, "procStart": proc_start(pid), "sessionId": session["session_id"],

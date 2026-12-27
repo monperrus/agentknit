@@ -17,7 +17,7 @@ code are corrected together.
 | Transport | Unix domain socket, `SOCK_STREAM` (`AF_UNIX`) |
 | Address | `<session_dir>/control.sock`, or `~/.local/share/agent_probe/<model>/<session_id>_control.sock` |
 | Encoding | One JSON object per line, UTF-8, terminated by `\n` |
-| Requests | `send`, `status`, `cancel`, `result` |
+| Requests | `send`, `status`, `cancel`, `result`, `stop` |
 | Direction | A client sends a request line; the server answers one reply line |
 | Authentication | None: filesystem permissions on the socket file (`0600`) |
 | Network | None: the socket is never exposed on a network interface |
@@ -43,6 +43,10 @@ inherit the setting from the session it resumes: the socket is enabled only
 when `control_socket=True` is passed again. A session dict passed back into
 `init_session(session=...)` is the exception: a live control server it still
 holds is closed first, then the argument decides.
+
+The `Resume:` line a session prints when it ends is built for the way that
+session ran: it ends with `--control-socket` when the session had the
+socket, so following the line gives the resumed session a socket again.
 
 Once enabled, the session carries:
 
@@ -75,6 +79,12 @@ matching `*/<session_id>_control.sock` under `~/.local/share/agent_probe/`.
 The socket file is created with mode `0600`. A file already at the path is
 removed before the socket is bound, so a new session with the same path
 takes over the path from a stale one.
+
+When a session binds its socket, the other `*_control.sock` files of the
+same directory that no process serves (a connection to them is refused) are
+removed too: they were left by sessions that crashed or were killed. A
+socket that answers, or that cannot be reached for another reason, is left
+alone.
 
 ## Wire format
 
@@ -249,12 +259,55 @@ The server keeps the outcome of the last 1000 messages that finished
 running or were cancelled. The outcome of a message still waiting is never
 dropped. An older id reports `unknown`.
 
+### `stop`
+
+Asks the session to exit. The server answers at once and only sets a flag.
+
+Request:
+
+```json
+{"cmd": "stop"}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `cmd` | string | Must be `"stop"` |
+
+Reply:
+
+```json
+{"ok": true}
+```
+
+| Field | Type | Meaning |
+|---|---|
+| `ok` | `bool` | Always `true` for `stop` |
+
+`{"ok": true}` means *the session was asked to exit*, not *it has exited*:
+the client learns that the process is gone when a connection to the socket
+is refused.
+
+The session's driver loop polls the flag. The interactive REPL checks it
+before each prompt and four times a second while it waits at the prompt,
+then exits as `exit` does: the snapshot is saved, the `session_end` record
+is written, the socket file is removed and the `Resume:` line is printed.
+A turn that is running is never interrupted: the REPL exits once that turn
+is over, without running the messages still queued.
+
+A driver loop that does not poll the flag (a custom loop, `run_async_repl`,
+a one-shot task) is not stopped by `stop`: the request is answered and
+nothing happens. Such a loop reads the flag with
+`session["_control_server"].stop_requested()`.
+
+A second `stop` is answered the same way. `status` keeps answering until
+the session has exited.
+
 ### Errors
 
 A request that cannot be served gets a reply with `ok` set to `false`:
 
 ```json
-{"ok": false, "error": "unknown cmd: 'stop'"}
+{"ok": false, "error": "unknown cmd: 'halt'"}
 ```
 
 | Situation | `error` |
@@ -377,11 +430,12 @@ assert control_result(path, message_id)["state"] in ("pending", "running", "done
 
 | Event | Effect on the socket |
 |---|---|
-| `init_session(control_socket=True)` | The socket file is created and the server thread starts |
+| `init_session(control_socket=True)` | The socket file is created and the server thread starts; stale `*_control.sock` files of the same directory are removed |
 | REPL exits normally (`exit`, `quit`, `q`, Ctrl-D) | The socket file is removed |
+| `stop` request, session driven by the interactive REPL | The session exits as above; the socket file is removed |
 | One-shot task or stdin task finishes | The socket file is removed |
 | `ControlServer.close()` | The socket file is removed |
-| The process crashes or is killed | The socket file stays, with no server behind it |
+| The process crashes or is killed | The socket file stays, with no server behind it, until a session next binds a socket in the same directory |
 
 A socket file that remains after a crash is stale. A client that connects
 to it gets `ConnectionRefusedError`; one that finds it later should treat
@@ -403,6 +457,9 @@ the file as proof of nothing and resume the session instead.
   model did what the message asked.
 * `cancel` removes a message that has not started; it cannot interrupt a
   running turn, and queued messages cannot be reordered.
+* `stop` ends the session only when its driver loop polls the flag: the
+  interactive REPL does, a custom loop or `run_async_repl` does not. It
+  never interrupts a running turn.
 * A sender is a declared name, not an authenticated identity: any process
   that can open the socket may name any sender.
 * No size limit on `message` beyond what one line can hold.
@@ -410,7 +467,8 @@ the file as proof of nothing and resume the session instead.
   not run when the process ends is lost, and its id means nothing to the
   restarted session.
 * A server that predates version 1 answers `send` without `id` and does not
-  know `cancel` or `result`.
+  know `cancel` or `result`. A server that predates `stop` answers it with
+  `{"ok": false, "error": "unknown cmd: 'stop'"}`.
 * `busy` reflects `run_turn` only: a side question (`side_query`) running
   does not set it.
 

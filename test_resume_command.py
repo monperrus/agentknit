@@ -48,6 +48,39 @@ def test_is_framework_cli_matches_module_entry_point():
     assert _is_framework_cli(core.__file__)
 
 
+def test_resume_command_ends_with_control_socket_when_the_session_ran_one(monkeypatch):
+    """Known-positive: the hint must restart the session the way it ran.
+
+    A session started with --control-socket used to print a Resume line
+    without it, so the resumed session had no socket and a supervisor's
+    next message got ConnectionRefusedError.
+    """
+    monkeypatch.setattr(core.sys, "argv", ["agentknit"])
+    assert (
+        _build_resume_cmd("test/model", "abc123", control_socket=True)
+        == "agentknit test/model --session abc123 --control-socket"
+    )
+
+
+def test_resume_command_has_no_control_socket_by_default(monkeypatch):
+    """Known-negative: a session without the socket keeps its old hint."""
+    monkeypatch.setattr(core.sys, "argv", ["agentknit"])
+    assert _build_resume_cmd("test/model", "abc123") == "agentknit test/model --session abc123"
+    assert (
+        _build_resume_cmd("test/model", "abc123", control_socket=False)
+        == "agentknit test/model --session abc123"
+    )
+
+
+def test_resume_command_of_a_wrapper_keeps_control_socket_last(monkeypatch):
+    """The flag is appended after --session for a wrapper too."""
+    monkeypatch.setattr(core.sys, "argv", ["/opt/bin/agent-glm-5.2.py"])
+    assert (
+        _build_resume_cmd("glm-5.2", "abc123", control_socket=True)
+        == "/opt/bin/agent-glm-5.2.py --session abc123 --control-socket"
+    )
+
+
 def test_include_model_can_be_forced(monkeypatch):
     monkeypatch.setattr(core.sys, "argv", ["/home/martin/bin/agent-glm-5.2.py"])
     assert (

@@ -17,6 +17,9 @@ line.
   has taken yet; replies ``{"ok": true, "id": int, "cancelled": bool}``.
 * ``{"cmd": "result", "id": int}`` -> reports what became of a message;
   replies ``{"ok": true, "id": int, "state": str, "error": str | null}``.
+* ``{"cmd": "stop"}`` -> asks the session to exit; replies ``{"ok": true}``.
+  The server only sets a flag: the driver loop (the REPL) sees it at its
+  next iteration and leaves through its normal teardown.
 * Anything else (bad JSON, unknown ``cmd``) -> ``{"ok": false,
   "error": "..."}``; the connection stays open — one bad line must not kill
   the socket.
@@ -106,9 +109,11 @@ class ControlServer:
         self._next_id = 1
         self._cancelled: set[int] = set()
         self._results: "dict[int, dict[str, Any]]" = {}
+        self._stop = threading.Event()
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if self._path.exists():
             self._path.unlink()
+        _prune_stale_sockets(self._path)
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self._sock.bind(str(self._path))
@@ -197,9 +202,20 @@ class ControlServer:
             if cmd == "cancel":
                 return {"ok": True, "id": message_id, "cancelled": self.cancel(message_id)}
             return {"ok": True, "id": message_id, **self.result(message_id)}
+        if cmd == "stop":
+            self._stop.set()
+            return {"ok": True}
         return {"ok": False, "error": f"unknown cmd: {cmd!r}"}
 
     # ── state shared with the driver loop ────────────────────────────────
+
+    def stop_requested(self) -> bool:
+        """True once a ``stop`` request asked the session to exit.
+
+        The driver loop polls this between turns and while idle at its
+        prompt; a turn that is running is never interrupted.
+        """
+        return self._stop.is_set()
 
     def pending(self) -> int:
         """Messages queued and not yet taken, not counting cancelled ones."""
@@ -307,6 +323,41 @@ def _parse_sender(sender: Any) -> "tuple[dict[str, str] | None, str | None]":
         return None, "'sender.name' must be a string"
     return {"kind": sender_type, "name": name}, None
 
+
+def _prune_stale_sockets(socket_path: Path) -> None:
+    """Remove the ``*_control.sock`` files next to *socket_path* that no
+    process serves.
+
+    A session that crashed or was killed leaves its socket file behind, and
+    a client that connects to one gets ``ConnectionRefusedError``. The next
+    session that binds in the same directory removes them, so a client
+    looking for a session's socket does not find a dead one first.
+
+    A socket is stale when a connection attempt is refused. Any other
+    outcome (a server answers, a timeout, a permission error) leaves the
+    file alone: that is not proof that nobody serves it. Never raises.
+    """
+    directory = socket_path.parent
+    try:
+        candidates = sorted(directory.glob("*_control.sock"))
+    except OSError:
+        return
+    for candidate in candidates:
+        if candidate == socket_path:
+            continue
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(0.5)
+        try:
+            probe.connect(str(candidate))
+        except ConnectionRefusedError:
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
+        except OSError:
+            pass
+        finally:
+            probe.close()
 
 
 def _control_request(socket_path: "str | Path", request: "dict[str, Any]", *,

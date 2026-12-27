@@ -4088,7 +4088,8 @@ def _completion_timeout_text(exc: CompletionTimeoutError, session: Session) -> s
     # The running program is the command to resume with.
     resume_cmd = _build_resume_cmd(model, session_id,
                                    default_program=sys.argv[0] if sys.argv else "",
-                                   include_model=None)
+                                   include_model=None,
+                                   control_socket=bool(session.get("control_socket_enabled")))
     resume_cmd = " ".join(resume_cmd.split())
     if session.get("non_interactive"):
         retry = f"Resume with {resume_cmd} to retry the same request"
@@ -6819,6 +6820,7 @@ def _build_resume_cmd(
     session_id: str,
     default_program: str | None = None,
     include_model: bool | None = None,
+    control_socket: bool = False,
 ) -> str:
     """Build the ``Resume: ...`` hint printed when a session ends.
 
@@ -6829,13 +6831,17 @@ def _build_resume_cmd(
 
     *include_model* forces the decision (``True``/``False``) instead of
     deriving it from the program name.
+
+    *control_socket* appends ``--control-socket`` when the session ran with
+    the control socket, so the resumed session has one again.
     """
     if default_program is None:
         default_program = sys.argv[0]
     if include_model is None:
         include_model = _is_framework_cli(default_program)
     model_part = f"{model} " if include_model else ""
-    return f"{default_program} {model_part}--session {session_id}"
+    socket_part = " --control-socket" if control_socket else ""
+    return f"{default_program} {model_part}--session {session_id}{socket_part}"
 
 
 def _repl_setup(
@@ -6999,6 +7005,12 @@ def _control_message_pending(session: "Session") -> bool:
     """True when the control socket queued a message not yet run as a turn."""
     inbox = session.get("_control_inbox")
     return inbox is not None and not inbox.empty()
+
+
+def _stop_requested(session: "Session") -> bool:
+    """True when a ``stop`` request on the control socket asked the REPL to exit."""
+    server = session.get("_control_server")
+    return server is not None and server.stop_requested()
 
 
 def _background_notice() -> str | None:
@@ -7276,12 +7288,17 @@ def run_repl(
         git_awareness_enabled=git_awareness_enabled,
         change_awareness_enabled=change_awareness_enabled,
     )
-    resume_cmd = _build_resume_cmd(model, session["session_id"], sys.argv[0])
+    resume_cmd = _build_resume_cmd(model, session["session_id"], sys.argv[0],
+                                   control_socket=bool(session.get("control_socket_enabled")))
 
     display_name = schema.get("display_name", f"agentknit {model}")
     print(f"{BOLD}{display_name}{RESET}  (type 'exit' to quit; {NEWLINE_HINT})\n")
     try:
         while True:
+            if _stop_requested(session):
+                # A `stop` request on the control socket: leave like `exit`,
+                # through the same teardown.
+                break
             pending = poll_control_message(session)
             if pending is not None:
                 print(f"{DIM}[control] {pending.message}{RESET}")
@@ -7292,8 +7309,11 @@ def run_repl(
                 t = read_repl_input(
                     f"{RL_BOLD}>{RL_RESET} ",
                     wake=lambda: (_background_completions_pending()
-                                  or _control_message_pending(session)))
+                                  or _control_message_pending(session)
+                                  or _stop_requested(session)))
             except BackgroundWake:
+                if _stop_requested(session):
+                    break
                 if _control_message_pending(session):
                     # A control message (e.g. a wake.py wake-up) arrived while
                     # the user was idle: the loop top runs it as the next turn.
@@ -7394,7 +7414,8 @@ def run_async_repl(
         git_awareness_enabled=git_awareness_enabled,
         change_awareness_enabled=change_awareness_enabled,
     )
-    resume_cmd = _build_resume_cmd(model, session["session_id"], sys.argv[0])
+    resume_cmd = _build_resume_cmd(model, session["session_id"], sys.argv[0],
+                                   control_socket=bool(session.get("control_socket_enabled")))
 
     display_name = schema.get("display_name", f"agentknit {model}")
     print(f"{BOLD}{display_name}{RESET}  (type 'exit' to quit; {NEWLINE_HINT})\n")
@@ -7586,7 +7607,8 @@ def main(argv: "list[str] | None" = None) -> None:
     if args.session:
         print_session_history(session)
 
-    resume_cmd = _build_resume_cmd(model, session["session_id"])
+    resume_cmd = _build_resume_cmd(model, session["session_id"],
+                                   control_socket=bool(session.get("control_socket_enabled")))
 
     if args.task:
         try:

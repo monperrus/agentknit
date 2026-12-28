@@ -63,6 +63,21 @@ def test_headless_session_is_not_registered(state) -> None:
     assert not state.exists()
 
 
+def test_headless_session_with_a_control_socket_is_registered(state, monkeypatch) -> None:
+    """autonomy-launch runs a role's agent so: the census must find it to list and message it."""
+    _tty(monkeypatch, True)
+    session = _init(non_interactive=True, control_socket=True)
+    rec = _record(state)
+    assert rec["sessionId"] == session["session_id"] and rec["nonInteractive"] is True
+    assert rec["controlSocket"] == str(session["control_socket_path"])
+    _core._close_control_server(session)
+
+
+def test_terminal_session_record_has_no_headless_key(state) -> None:
+    _registry.register({"session_id": "abc123"})
+    assert "nonInteractive" not in _record(state)
+
+
 def test_terminal_session_registers(state, monkeypatch) -> None:
     _tty(monkeypatch, True)
     session = _init()

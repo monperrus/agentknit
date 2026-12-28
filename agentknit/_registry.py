@@ -1,4 +1,4 @@
-"""Live-session registry: one ``<pid>.json`` per running interactive session.
+"""Live-session registry: one ``<pid>.json`` per running session that can be reached.
 
 The same contract as Claude Code's ``~/.claude/sessions/<pid>.json``: the file
 exists while the process runs and is removed when it exits normally, so a file
@@ -9,7 +9,7 @@ on a resume).
 
     $AGENTKNIT_STATE_HOME/sessions/<pid>.json   (default ~/.local/state/agentknit)
     {"pid", "procStart", "sessionId", "model", "cwd", "argv", "startedAt",
-     "journal", "controlSocket"}
+     "journal", "controlSocket", "nonInteractive"}
 
 ``journal`` is the path of the session's write-ahead journal, ``/dev/null`` for
 a session that has none (``--no-durable`` and no ``session_dir``).
@@ -17,7 +17,12 @@ a session that has none (``--no-durable`` and no ``session_dir``).
 session has one: a reader that finds it absent treats it as none (an older
 agentknit writes neither key).
 
-Headless sessions (``non_interactive``) are not registered: nothing reopens them.
+A session run from a terminal is registered. A headless one (``non_interactive``)
+only when it has a control socket: a long-lived agent that other programs find
+here to send it messages. Its record carries ``nonInteractive: true``, a key
+absent from the others, so that a reader that reopens sessions can start it again
+the same way or leave it. A headless session without a control socket ends by
+itself and nobody can reach it: it is not registered.
 """
 
 from __future__ import annotations
@@ -92,7 +97,8 @@ def register(session: Any) -> Path | None:
     (:func:`prune_dead`). Never raises: the registry must not get in a
     session's way."""
     global _registered
-    if session.get("non_interactive") or not session.get("session_id"):
+    headless = bool(session.get("non_interactive"))
+    if (headless and not session.get("control_socket_enabled")) or not session.get("session_id"):
         return None
     prune_dead()
     pid = os.getpid()
@@ -105,6 +111,8 @@ def register(session: Any) -> Path | None:
            "journal": str(journal.path) if (journal := session.get("_journal")) else "/dev/null"}
     if session.get("control_socket_enabled"):
         rec["controlSocket"] = str(session["control_socket_path"])
+    if headless:
+        rec["nonInteractive"] = True
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")

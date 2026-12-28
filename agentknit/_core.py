@@ -5397,7 +5397,11 @@ def side_query(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Se
     structured = session["structured"]
     msgs = wire_messages(_side_query_messages(list(session["messages"]), question,
                                               structured, preamble))
-    kwargs: dict[str, Any] = dict(model=model, messages=msgs, temperature=0)
+    # Endpoint-declared fields win, as in _complete: Kimi K3 rejects any
+    # temperature but 1.
+    request_params = session.get("request_params") or {}
+    kwargs: dict[str, Any] = dict(model=model, messages=msgs,
+                                  temperature=request_params.get("temperature", 0))
     if "exclude-user" not in session.get("options", []):
         kwargs["user"] = session["cache_key"]
     if structured:
@@ -5407,7 +5411,7 @@ def side_query(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Se
         kwargs["max_tokens"] = max_tokens
     elif session.get("max_output_tokens"):
         kwargs["max_tokens"] = session["max_output_tokens"]
-    extra: dict[str, Any] = {}
+    extra: dict[str, Any] = {k: v for k, v in request_params.items() if k != "temperature"}
     if "exclude-prompt_cache_key" not in session.get("options", []):
         extra["prompt_cache_key"] = session["cache_key"]
     if "openrouter.ai" in (getattr(getattr(client, "base_url", None), "host", None) or ""):

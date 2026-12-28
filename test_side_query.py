@@ -63,6 +63,20 @@ def test_inflight_tool_call_gets_still_running_result(tmp_path) -> None:
     assert call["extra_body"] == {"prompt_cache_key": "side-test"}
 
 
+def test_endpoint_request_params_win(tmp_path) -> None:
+    """Kimi K3 answers 400 to any temperature but the one its endpoint declares."""
+    session = _session(tmp_path, _midturn_messages())
+    session["request_params"] = {"temperature": 1, "reasoning_effort": "low"}
+    client = _Client()
+    agentknit.side_query(client, "m", session, "q?")
+    (call,) = client.calls
+    assert call["temperature"] == 1
+    assert call["extra_body"] == {"reasoning_effort": "low", "prompt_cache_key": "side-test"}
+    del session["request_params"]
+    agentknit.side_query(client, "m", session, "q?")
+    assert client.calls[1]["temperature"] == 0
+
+
 def test_session_is_untouched(tmp_path) -> None:
     session = _session(tmp_path, _midturn_messages())
     before = copy.deepcopy(session["messages"])

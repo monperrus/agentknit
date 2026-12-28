@@ -164,6 +164,32 @@ def test_glm_compaction_rewrites_references_and_undefers(tmp_path) -> None:
     assert not deferred.is_deferred(weather) and deferred.is_deferred(stock)
 
 
+def test_glm_mid_turn_compaction_undefers_in_the_same_turn(tmp_path) -> None:
+    s = session_for("glm", tmp_path)
+    client = ScriptedClient([
+        call("c1", "search_tools", query="weather"),
+        call("c2", "echo", query="x"),
+        _Message("assistant", "done", None),
+    ])
+    compacted: list[bool] = []
+
+    def compact_after_the_reveal(session, usage, phase) -> bool:
+        # Stands in for compact_session: the reveal is summarized away.
+        if phase == "mid_turn" and not compacted and session.get("_revealed_tools"):
+            compacted.append(True)
+            session["messages"] = [m for m in session["messages"] if m["role"] == "system"]
+            session["messages"].append({"role": "user", "content": "summary"})
+            deferred.after_compaction(session)
+        return False
+
+    s["compaction_policy"] = compact_after_the_reveal
+    core.run_turn(client, "m", s, "q")
+    assert compacted
+    sent = {deferred.tool_name(t): deferred.is_deferred(t) for t in client.requests[-1]["tools"]}
+    assert sent["get_weather"] is False
+    assert sent["get_stock_price"] is True
+
+
 def test_resume_normalisation_accepts_reveal_messages() -> None:
     msgs = [
         {"role": "system", "content": "s"},

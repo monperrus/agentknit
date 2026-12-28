@@ -5496,7 +5496,6 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
               sender: "dict[str, str] | None" = None) -> SessionResult:
     messages   = session["messages"]
     who = dict(sender) if sender else None  # recorded when given; a header only for non-humans
-    tools      = session["tools"]
     structured = session["structured"]
     journal    = session.get("_journal")
     loop_history: list[str] = []
@@ -5687,7 +5686,7 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
         on *diagnostic* instead: feature off, restarts used up, or no handoff
         prompt obtained.
         """
-        nonlocal messages, tools, total_tokens, pending_ta, checkpoint_open, loop_restarts
+        nonlocal messages, total_tokens, pending_ta, checkpoint_open, loop_restarts
         if not session.get("loop_handoff_enabled", True):
             return False
 
@@ -5711,7 +5710,7 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                 structured, None))
         if structured:
             # Same tools as the turn's requests, so the prompt cache still hits.
-            kwargs["tools"] = tools
+            kwargs["tools"] = session["tools"]
             kwargs["tool_choice"] = "none"
         try:
             resp = _complete(client, session, **kwargs)
@@ -5739,7 +5738,7 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
             "role": "user", "loop_handoff": True, "ts": ts,
             "content": _LOOP_HANDOFF_MESSAGE.format(request=request, handoff=handoff)}]
         _deferred.after_compaction(cast("dict[str, Any]", session))
-        messages, tools = session["messages"], session["tools"]
+        messages = session["messages"]
         if journal is not None:
             _write_journal_record(session, {"type": "reset_messages", "reason": "loop_handoff",
                                             "messages": list(messages)})
@@ -5764,7 +5763,9 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
             _check_cancelled()
             kwargs: dict[str, Any] = dict(model=model, messages=messages, temperature=0)
             if structured:
-                kwargs["tools"] = tools
+                # Read per request: compaction can replace the list mid-turn
+                # (glm un-defers the tools whose references it summarized).
+                kwargs["tools"] = session["tools"]
                 kwargs["tool_choice"] = "auto"
             request_started_at = time.monotonic()
             try:

@@ -653,9 +653,9 @@ class _Response:
 
 
 # Keys agentknit records on a message for itself: when it was appended, who
-# wrote it, and that it is a compaction summary. Strict providers (Mistral)
-# answer 422 for any key they do not know.
-_PRIVATE_MESSAGE_KEYS = frozenset({"ts", "sender", "compacted_summary"})
+# wrote it, and that it is a compaction summary or a loop handoff. Strict
+# providers (Mistral) answer 422 for any key they do not know.
+_PRIVATE_MESSAGE_KEYS = frozenset({"ts", "sender", "compacted_summary", "loop_handoff"})
 
 
 def wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

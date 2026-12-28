@@ -1,4 +1,7 @@
-"""Regression tests for deterministic tool-loop detection and automatic breaks."""
+"""Regression tests for deterministic tool-loop detection and automatic breaks.
+
+The restart that follows a break is in ``test_loop_handoff.py``; it is off here.
+"""
 
 from __future__ import annotations
 
@@ -66,7 +69,8 @@ def _session(tmp_path: Any, results: list[str], **overrides: Any) -> Any:
     session = init_session({"model": "m", "endpoint": "https://example.test/v1",
                             "tool_specs": specs, "tool_dispatch": dispatch},
                            non_interactive=True, strict_cache_proof=False,
-                           session_dir=tmp_path / "session", **overrides)
+                           session_dir=tmp_path / "session",
+                           **{"loop_handoff_enabled": False, **overrides})
     return session
 
 

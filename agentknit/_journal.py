@@ -14,7 +14,7 @@ reconstructed to the exact point of failure:
 * ``tool_start`` — written **before** a tool executes (call_id, name, args)
 * ``tool_end`` — written **after** it returns (call_id, result)
 * ``turn_start`` / ``turn_end`` — turn lifecycle markers
-* ``reset_messages`` — the history was replaced (compaction, ``/clear``)
+* ``reset_messages`` — the history was replaced (compaction, ``/clear``, loop handoff)
 
 Replay semantics (:func:`replay_journal`):
 

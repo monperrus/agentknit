@@ -193,8 +193,8 @@ def test_update_every_skips_calls(monkeypatch) -> None:
     """update_every=3 injects on LLM calls 3, 6, … only."""
     msgs = [
         (_Message(role="assistant", content=None,
-                  tool_calls=[_FakeToolCall(f"c{i}", "read_file", '{"path": "x"}')]), 1000 * i)
-        for i in range(1, 4)
+                  tool_calls=[_FakeToolCall(f"c{i}", "read_file", f'{{"path": "x{i}"}}')]), 1000 * i)
+        for i in range(1, 4)  # distinct calls: three identical ones are a loop
     ]
     msgs.append((_Message(role="assistant", content="done", tool_calls=None), 4000))
     session, _ = _run_scripted(monkeypatch, msgs, token_awareness_update_every=3,

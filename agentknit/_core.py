@@ -71,6 +71,19 @@ Event types
     The agent produced its final reply.  Data: ``text``, ``fmt``.
 ``token_limit``
     The token budget was exceeded.  Data: ``used``, ``limit``, ``fmt``.
+``loop_detected``
+    The model repeated the same tool-call cycle with the same results.  Data:
+    ``repetitions``, ``period``, ``tool_names``, ``diagnostic``, ``fmt``.
+``loop_handoff_started``
+    A handoff prompt is about to be requested to leave the loop.  Data:
+    ``restart``, ``max_restarts``, ``fmt``.
+``loop_handoff``
+    The history was cleared and the turn goes on from the handoff prompt.
+    Data: ``handoff``, ``restart``, ``max_restarts``, ``cleared_messages``,
+    ``fmt``.
+``loop_handoff_failed``
+    No restart: the turn ends on the loop diagnostic.  Data: ``reason``,
+    ``fmt``.
 ``session_resumed``
     Session history was loaded from disk (or not found).  Data: ``session_id``,
     ``messages_loaded``, ``source_model`` (optional), ``fmt``.
@@ -404,6 +417,33 @@ _POST_COMPACTION_NOTICE = (
     "context headroom again ({budget}). Keep working normally — no need to "
     "rush, checkpoint, or stop early.\n"
     "</post_compaction>"
+)
+
+# Asked of a model caught in a tool-call loop, on top of its full history:
+# the answer is the only thing it wrote that survives into the clear context.
+_LOOP_HANDOFF_PROMPT = (
+    "You are stuck: {diagnostic}\n\n"
+    "Your context is about to be cleared, and the task restarts from a "
+    "handoff prompt. Write that prompt now, as plain text, addressed to an "
+    "agent that has seen nothing of this conversation. Do not call any tool. "
+    "Include:\n"
+    "- The goal, and every constraint or preference the user gave\n"
+    "- What is done: files changed, commands run and their outcomes\n"
+    "- Processes still running in the background, and how to check them\n"
+    "- The calls that were repeated, why they gave nothing new, and that "
+    "they must not be retried\n"
+    "- A different approach to try first, then the remaining steps\n"
+    "Reply with the handoff prompt only."
+)
+
+# Opens the clear context after a loop restart.
+_LOOP_HANDOFF_MESSAGE = (
+    "<loop_handoff>\n"
+    "The previous context of this session was caught in a tool-call loop and "
+    "was cleared. Files and background processes are as it left them. Continue "
+    "the task from the handoff prompt below; do not repeat the calls it names.\n"
+    "</loop_handoff>\n\n"
+    "{request}Handoff prompt:\n{handoff}"
 )
 
 BOLD = "\033[1m"
@@ -3180,6 +3220,9 @@ class Session(TypedDict):
     loop_detection_enabled: NotRequired[bool]
     loop_detection_max_repeats: NotRequired[int]
     loop_detection_window: NotRequired[int]
+    # What follows a detected loop: a handoff prompt and a clear context.
+    loop_handoff_enabled: NotRequired[bool]
+    loop_handoff_max_restarts: NotRequired[int]
     # durability
     # NotRequired: sessions saved before the durable-recovery feature lack
     # this key; the restore path defaults it to True.
@@ -3277,6 +3320,8 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
                  loop_detection_enabled: bool | None = None,
                  loop_detection_max_repeats: int | None = None,
                  loop_detection_window: int | None = None,
+                 loop_handoff_enabled: bool | None = None,
+                 loop_handoff_max_restarts: int | None = None,
                  tool_loading: str | None = None,
                  tool_search: "_deferred.ToolSearch | None" = None,
                  ) -> "Session":
@@ -3399,6 +3444,12 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
     (``system_prompt_supplement``) plus, in inline call-delivery mode, the
     tool-call protocol the model needs to call tools at all.  The startup
     awareness checklist is not emitted either.  Default ``False``.
+
+    ``loop_handoff_enabled`` — when a tool-call loop is detected, ask the
+    model for a handoff prompt, clear the history and continue the same turn
+    from that prompt (default ``True``).  ``False`` ends the turn on the
+    diagnostic.  ``loop_handoff_max_restarts`` — restarts allowed per turn
+    (default ``2``); the next loop ends the turn.
     """
     loop_detection_enabled = (bool(schema.get("loop_detection_enabled", True))
                               if loop_detection_enabled is None else loop_detection_enabled)
@@ -3410,6 +3461,12 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
         raise ValueError("loop_detection_max_repeats must be at least 2")
     if loop_detection_window < 1:
         raise ValueError("loop_detection_window must be at least 1")
+    handoff_enabled = (bool(schema.get("loop_handoff_enabled", True))
+                       if loop_handoff_enabled is None else loop_handoff_enabled)
+    handoff_max_restarts = (int(schema.get("loop_handoff_max_restarts", 2))
+                            if loop_handoff_max_restarts is None else loop_handoff_max_restarts)
+    if handoff_max_restarts < 1:
+        raise ValueError("loop_handoff_max_restarts must be at least 1")
     if bare:
         user_awareness_enabled = system_awareness_enabled = False
         git_awareness_enabled = change_awareness_enabled = False
@@ -3537,6 +3594,13 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
         restored.setdefault("parallel_tool_dispatch_max_workers", 8)
         if tool_executor is not None:
             restored["tool_executor"] = tool_executor
+        # Snapshots older than the loop handoff take the spec's values.
+        restored.setdefault("loop_handoff_enabled", handoff_enabled)
+        restored.setdefault("loop_handoff_max_restarts", handoff_max_restarts)
+        if loop_handoff_enabled is not None:
+            restored["loop_handoff_enabled"] = loop_handoff_enabled
+        if loop_handoff_max_restarts is not None:
+            restored["loop_handoff_max_restarts"] = loop_handoff_max_restarts
         # Compaction overrides.
         if compaction_enabled is not None:
             restored["compaction_enabled"] = compaction_enabled
@@ -3831,6 +3895,8 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
         "loop_detection_enabled": loop_detection_enabled,
         "loop_detection_max_repeats": loop_detection_max_repeats,
         "loop_detection_window": loop_detection_window,
+        "loop_handoff_enabled": handoff_enabled,
+        "loop_handoff_max_restarts": handoff_max_restarts,
         "min_cacheable_tokens": (
             min_cacheable_tokens if min_cacheable_tokens is not None
             else schema.get("min_cacheable_tokens", DEFAULT_MIN_CACHEABLE_TOKENS)
@@ -5361,21 +5427,28 @@ def side_query(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Se
                             "cached_tokens", "cache_creation_tokens", "reasoning_tokens")}
     _log(session, record)
     if count_usage and usage is not None:
-        u = record["usage"]
-        totals = session["usage_totals"]
-        totals["prompt"] += u["prompt_tokens"]
-        totals["completion"] += u["completion_tokens"]
-        totals["total"] += u["total_tokens"]
-        totals["cached"] += u["cached_tokens"]
-        totals["cache_write"] += u["cache_creation_tokens"]
-        totals["reasoning"] = totals.get("reasoning", 0) + u["reasoning_tokens"]
-        _emit(session, "usage", purpose="side_query",
-              prompt=u["prompt_tokens"], completion=u["completion_tokens"],
-              total=u["total_tokens"], cached=u["cached_tokens"],
-              cache_write=u["cache_creation_tokens"], reasoning=u["reasoning_tokens"],
-              fmt=f"{DIM}{MAG}[tokens · side query] "
-                  f"{fmt_usage(usage, prompt_tokens_known=session.get('reports_prompt_tokens', True))}{RESET}")
+        _count_extra_usage(session, usage, "side_query", "side query")
     return answer
+
+
+def _count_extra_usage(session: Session, usage: object, purpose: str, label: str) -> None:
+    """Account an LLM call made beside the turn's own requests, and show it."""
+    u = {k: getattr(usage, k, 0) or 0 for k in
+         ("prompt_tokens", "completion_tokens", "total_tokens",
+          "cached_tokens", "cache_creation_tokens", "reasoning_tokens")}
+    totals = session["usage_totals"]
+    totals["prompt"] += u["prompt_tokens"]
+    totals["completion"] += u["completion_tokens"]
+    totals["total"] += u["total_tokens"]
+    totals["cached"] += u["cached_tokens"]
+    totals["cache_write"] += u["cache_creation_tokens"]
+    totals["reasoning"] = totals.get("reasoning", 0) + u["reasoning_tokens"]
+    _emit(session, "usage", purpose=purpose,
+          prompt=u["prompt_tokens"], completion=u["completion_tokens"],
+          total=u["total_tokens"], cached=u["cached_tokens"],
+          cache_write=u["cache_creation_tokens"], reasoning=u["reasoning_tokens"],
+          fmt=f"{DIM}{MAG}[tokens · {label}] "
+              f"{fmt_usage(usage, prompt_tokens_known=session.get('reports_prompt_tokens', True))}{RESET}")
 
 
 def _observe_loop(
@@ -5423,6 +5496,7 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
     structured = session["structured"]
     journal    = session.get("_journal")
     loop_history: list[str] = []
+    loop_restarts = 0
 
     # A turn that died between the model's tool_calls and their results
     # (Ctrl-C, crash, a tool thread killed) leaves an assistant message whose
@@ -5601,6 +5675,85 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
         if timeout_expired is not None and timeout_expired.is_set():
             raise TimeoutError("run_turn timed out")
         raise KeyboardInterrupt()
+
+    def _restart_from_handoff(diagnostic: str) -> bool:
+        """Leave a detected loop: handoff prompt, clear history, same turn.
+
+        Returns ``False``, with the history untouched, when the turn must end
+        on *diagnostic* instead: feature off, restarts used up, or no handoff
+        prompt obtained.
+        """
+        nonlocal messages, tools, total_tokens, pending_ta, checkpoint_open, loop_restarts
+        if not session.get("loop_handoff_enabled", True):
+            return False
+
+        def _give_up(reason: str) -> bool:
+            _log(session, {"type": "loop_handoff_failed", "reason": reason})
+            _emit(session, "loop_handoff_failed", reason=reason,
+                  fmt=f"{YEL}[loop handoff] not restarted: {reason}{RESET}")
+            return False
+
+        limit = session.get("loop_handoff_max_restarts", 2)
+        if loop_restarts >= limit:
+            return _give_up(f"already restarted {loop_restarts} times this turn")
+        _check_cancelled()
+        _emit(session, "loop_handoff_started", restart=loop_restarts + 1, max_restarts=limit,
+              fmt=f"{DIM}{MAG}[loop handoff] asking for a handoff prompt, then restarting "
+                  f"in a clear context ({loop_restarts + 1}/{limit}){RESET}")
+        kwargs: dict[str, Any] = dict(
+            model=model, temperature=0,
+            messages=_side_query_messages(
+                messages, _LOOP_HANDOFF_PROMPT.format(diagnostic=diagnostic),
+                structured, None))
+        if structured:
+            # Same tools as the turn's requests, so the prompt cache still hits.
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "none"
+        try:
+            resp = _complete(client, session, **kwargs)
+        except Exception as exc:
+            return _give_up(f"the handoff request failed: {exc}")
+        _check_cancelled()
+        usage = getattr(resp, "usage", None)
+        if usage:
+            _count_extra_usage(session, usage, "loop_handoff", "loop handoff")
+            total_tokens += (max(0, (getattr(usage, "prompt_tokens", 0) or 0)
+                                 - (getattr(usage, "cached_tokens", 0) or 0))
+                             + (getattr(usage, "completion_tokens", 0) or 0))
+        handoff = (getattr(resp.choices[0].message, "content", None) or "").strip()
+        if not handoff:
+            return _give_up("the model wrote no handoff prompt")
+
+        # The request is repeated verbatim: a model that was looping may have
+        # paraphrased it badly.
+        header = sender_header(who)
+        request = (f"Original request, verbatim:\n{header + chr(10) if header else ''}{task}\n\n"
+                   if task else "")
+        cleared = sum(1 for m in messages if m.get("role") != "system")
+        ts = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        session["messages"] = [m for m in messages if m.get("role") == "system"] + [{
+            "role": "user", "loop_handoff": True, "ts": ts,
+            "content": _LOOP_HANDOFF_MESSAGE.format(request=request, handoff=handoff)}]
+        _deferred.after_compaction(cast("dict[str, Any]", session))
+        messages, tools = session["messages"], session["tools"]
+        if journal is not None:
+            _write_journal_record(session, {"type": "reset_messages", "reason": "loop_handoff",
+                                            "messages": list(messages)})
+        # Readings and counters of the cleared context.
+        session["compaction_last_prompt_tokens"] = 0
+        pending_ta = None
+        checkpoint_open = False
+        loop_history.clear()
+        loop_restarts += 1
+        _log(session, {"type": "loop_handoff", "restart": loop_restarts,
+                       "cleared_messages": cleared, "handoff": handoff, "ts": ts})
+        shown = "" if session.get("_content_was_streamed") else f"\n{handoff}"
+        _emit(session, "loop_handoff", handoff=handoff, restart=loop_restarts,
+              max_restarts=limit, cleared_messages=cleared,
+              fmt=f"{DIM}{MAG}[loop handoff] context cleared ({cleared} messages); "
+                  f"continuing from the handoff prompt{RESET}{shown}")
+        _save_messages_snapshot(session)
+        return True
 
     try:
         while True:
@@ -5952,6 +6105,8 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                                                [str(call["name"]) for call in loop_step],
                                                _append_message)
                     if diagnostic is not None:
+                        if _restart_from_handoff(diagnostic):
+                            continue
                         return _session_result(session, diagnostic)
                 forced_final = _reduce_step(step_start)
                 if forced_final is None:
@@ -6010,6 +6165,8 @@ def _run_turn(client: openai.OpenAI | SubprocessOpenAI, model: str, session: Ses
                                                    [name for name, _args in calls],
                                                    _append_message)
                         if diagnostic is not None:
+                            if _restart_from_handoff(diagnostic):
+                                continue
                             return _session_result(session, diagnostic)
                     forced_final = _reduce_step(step_start)
                     if forced_final is None:

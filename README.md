@@ -554,6 +554,10 @@ generic `on_event` handler.
 | `final_answer` | Agent produces its final reply | `text`, `fmt` |
 | `checkpoint_notes` | A text-only reply answered the token-awareness checkpoint reminder; the turn continues instead of ending | `text`, `fmt` |
 | `token_limit` | Token budget exceeded | `used`, `limit`, `fmt` |
+| `loop_detected` | The same tool-call cycle was repeated with the same results | `repetitions`, `period`, `tool_names`, `diagnostic`, `fmt` |
+| `loop_handoff_started` | A handoff prompt is about to be requested to leave the loop | `restart`, `max_restarts`, `fmt` |
+| `loop_handoff` | The history was cleared; the turn goes on from the handoff prompt | `handoff`, `restart`, `max_restarts`, `cleared_messages`, `fmt` |
+| `loop_handoff_failed` | No restart; the turn ends on the loop diagnostic | `reason`, `fmt` |
 | `session_resumed` | Session history was loaded from disk | `session_id`, `messages_loaded`, `fmt` |
 | `provider_pinned` | OpenRouter provider was locked for the session | `provider`, `fmt` |
 | `compaction` | Context was compacted into a summary | `summary`, `compacted_turns`, `fmt` |
@@ -743,6 +747,26 @@ reset and it has context headroom again — otherwise it keeps behaving as if
 the window were still nearly full. Compaction events are emitted as
 `"compaction"` events and logged to the session trace.
 
+### Loop detection and handoff
+
+A model that repeats the same tool calls and gets the same results is stopped
+after `loop_detection_max_repeats` repetitions, and the `⛔ Loop detected`
+error is shown (`loop_detected` event). The turn then goes on by itself: the
+model writes a handoff prompt, the history is cleared down to the system
+prompt, and the same turn continues from the original request plus that
+handoff. Background processes are not touched.
+
+The turn ends on the loop error instead when no handoff prompt is obtained or
+when a turn has already restarted `loop_handoff_max_restarts` times.
+
+| Agent spec key / `init_session` argument | Default | Meaning |
+|---|---|---|
+| `loop_detection_enabled` | `true` | Detect loops |
+| `loop_detection_max_repeats` | `3` | Consecutive repetitions that count as a loop |
+| `loop_detection_window` | `8` | Recent tool steps compared; bounds the longest cycle detected |
+| `loop_handoff_enabled` | `true` | Restart from a handoff prompt; `false` ends the turn on the loop error |
+| `loop_handoff_max_restarts` | `2` | Restarts allowed per turn |
+
 ### Per-step context policy (`step_reducer`)
 
 Compaction acts on the whole history once it is large. A `step_reducer` acts
@@ -810,7 +834,7 @@ Every state transition inside a turn is journaled *as it happens*:
 | `tool_start` | **before** a tool executes | crash before `tool_end` → side effects unknown |
 | `tool_end` | **after** the tool returns | result is known; never re-run it |
 | `turn_start` / `turn_end` | around each turn | `turn_start` without `turn_end` → crashed mid-turn |
-| `reset_messages` | compaction, `/clear` | history replacement is replayed, not lost |
+| `reset_messages` | compaction, `/clear`, loop handoff | history replacement is replayed, not lost |
 
 On resume (`--session <id>`) the journal is replayed and takes precedence over
 a stale snapshot:

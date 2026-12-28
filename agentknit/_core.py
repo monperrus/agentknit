@@ -160,10 +160,14 @@ from . import _registry
 
 DEFAULT_ENDPOINT = "https://openrouter.ai/api/v1"
 DEFAULT_MAX_TOKENS = 3_000_000
-# Per-request bound on the OpenAI client (covers DNS + connect + read).
-# Without this, a request that never gets a response hangs the underlying
-# socket call forever — run_turn's cooperative `timeout=` only checks
-# between requests, so it cannot preempt one that is already in flight.
+# Per-socket-read bound on the OpenAI client (DNS, connect and read each
+# get it). Without this, a request that never gets a response hangs the
+# underlying socket call forever — run_turn's cooperative `timeout=` only
+# checks between requests, so it cannot preempt one that is already in
+# flight. It equals DEFAULT_SUBPROCESS_TIMEOUT, the cap on one whole
+# completion, and must not be lower: a non-streaming response arrives as
+# one silent wait of its whole duration, so a lower bound would cut every
+# completion that takes longer than it and retry it from scratch.
 DEFAULT_REQUEST_TIMEOUT_S = 300.0
 LOG_BASE = Path.home() / ".local" / "share" / "agent_probe"
 
@@ -6493,7 +6497,8 @@ def create_client(schema: "dict[str, Any]") -> "openai.OpenAI | SubprocessOpenAI
     a request that never gets a response (a stale connection or hung DNS
     lookup after suspend/resume, say) blocks ``client.chat.completions.create``
     forever; ``run_turn``'s cooperative ``timeout=`` cannot preempt that
-    single in-flight call, so nothing ever bounds it.
+    single in-flight call, so nothing ever bounds it. The timeout is per
+    socket read; ``command_timeout`` bounds the whole completion.
     """
     schema = _normalize_schema(schema)
     if schema.get("inference_db") and schema.get("_inference_db_applied") != schema["inference_db"]:

@@ -192,9 +192,16 @@ def _count_retry(deadline: _Deadline | None) -> None:
 
 
 def _check_deadline_budget(deadline: _Deadline | None, delay: float = 0.0) -> None:
-    """Raise if waiting *delay* more seconds would pass the completion deadline."""
+    """Raise if waiting *delay* more seconds would pass the completion deadline.
+
+    A budget that is already spent is the cap being reached, whatever the
+    caller was about to do next, and is reported as such. Only a budget
+    that still has time in it, but less than the *delay* of the next retry,
+    is a retry dropped before it was sent.
+    """
     if deadline is not None and deadline.remaining() <= delay:
-        raise _completion_timeout_error(deadline, before_send=delay > 0)
+        raise _completion_timeout_error(
+            deadline, before_send=delay > 0 and not deadline.exceeded())
 
 
 def _read_body_under_deadline(resp: httpx.Response, deadline: _Deadline) -> None:
@@ -226,6 +233,31 @@ def _read_body(resp: httpx.Response, deadline: _Deadline | None) -> None:
         resp.read()
     else:
         _read_body_under_deadline(resp, deadline)
+
+
+def _bound_read_timeout(request: httpx.Request, timeout: httpx.Timeout | None,
+                        deadline: _Deadline | None) -> None:
+    """Keep the request's socket read timeout within what is left of *deadline*.
+
+    The deadline watchdog can only abort a response it can see, and httpx
+    has none to show before the provider's first byte: a provider that
+    accepts the request and then stays silent is otherwise waited for until
+    the per-read timeout, whatever is left of the budget. Bounding the
+    request's read timeout by the remaining budget makes that wait end no
+    later than the cap, so the cap is what a silent provider hits.
+
+    httpx reads the timeout of each request from ``request.extensions`` and
+    falls back to the client's, so a request without a deadline is left
+    untouched.
+    """
+    if deadline is None:
+        return
+    remaining = deadline.remaining()
+    timeouts = dict(timeout.as_dict()) if timeout is not None else {}
+    read = timeouts.get("read")
+    if read is None or read > remaining:
+        timeouts["read"] = max(remaining, 0.0)
+        request.extensions["timeout"] = timeouts
 
 
 def _response_socket(resp: httpx.Response) -> socket.socket | None:
@@ -672,6 +704,7 @@ class _Completions:
                     on_request_attempt({"payload": payload})
                 request = self._client._http.build_request(
                     "POST", url, headers=headers, json=payload)
+                _bound_read_timeout(request, self._client._http.timeout, deadline)
                 # A non-streaming body is read by httpx inside send(), which
                 # would bypass the completion deadline; send lazily and read
                 # it below instead. Without a deadline the old eager send is
@@ -982,7 +1015,7 @@ class _Completions:
                                     entry["function"]["arguments"] += fn["arguments"]
                 finally:
                     watchdog.stop()
-            except Exception:
+            except Exception as exc:
                 # The watchdog aborts the socket, which surfaces here as a
                 # transport error (ReadError/RemoteProtocolError), not as the
                 # ReadTimeout a stall used to raise. A deadline is final; a
@@ -993,6 +1026,13 @@ class _Completions:
                     raise _completion_timeout_error(
                         deadline, assembled_reasoning + assembled_content) from None
                 if watchdog.reason is None:
+                    # The request's own read timeout, with the budget spent:
+                    # the wait for the provider's bytes was bounded by what
+                    # was left of the cap, so this is the cap being reached.
+                    if (deadline is not None and deadline.exceeded()
+                            and isinstance(exc, httpx.ReadTimeout)):
+                        raise _completion_timeout_error(
+                            deadline, assembled_reasoning + assembled_content) from None
                     raise
             finally:
                 resp.close()

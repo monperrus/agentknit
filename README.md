@@ -706,7 +706,10 @@ touched, errors, next steps). The summary replaces the compacted prefix, while
 the most recent turns remain in raw form.
 
 Compaction is **enabled by default** and configured via the agent spec or
-programmatic arguments:
+programmatic arguments.  A spec that names no `compaction_trigger_tokens`
+compacts at 80 % of its `context_window` (`400,000` tokens when it names no
+window either, so a `320,000`-token trigger): declare the real
+`context_window` of an endpoint whose window is smaller, or name the trigger.
 
 ```python
 from agentknit import run_task

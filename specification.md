@@ -61,7 +61,7 @@ model on to the subprocess:
 | `max_output_tokens` | integer | no | Override the default `max_tokens` value sent with every API request. |
 | `reports_prompt_tokens` | boolean | no | Set `false` when the backend never reports an input token count (some non-OpenAI protocols carry none).  Prefix caching is then unverifiable rather than broken: strict cache proof stands down with a one-off `cache_unmeasurable` event instead of aborting, and stays armed for every other provider.  Prefer this over `--no-strict-cache-proof`, which disables the check wholesale. |
 | `reports_cache_on_hit_only` | boolean | no | Set `true` when the backend sends its cache fields only on a cache hit and omits them on a miss (e.g. Kimi).  A response without them then counts as 0 cached tokens instead of missing accounting: a first call that misses does not abort, and later misses still emit `cache_proof_missing`. |
-| `context_window` | integer | no | Declared context window size of the model in tokens.  Currently used as the default denominator for the token-awareness countdown (see [Token awareness](#token-awareness)); raising it past the compaction trigger is deliberate over-provisioning — compaction still runs at the trigger.  Also settable via the `--context-window N` CLI flag, applied on top of the loaded spec (works with `run://` models without a spec file). |
+| `context_window` | integer | no | Declared context window size of the model in tokens.  The default denominator for the token-awareness countdown (see [Token awareness](#token-awareness)) and the base of the default compaction trigger: a spec that names no `compaction_trigger_tokens` compacts at 80 % of this window (`400,000` when the spec names no window either, so `320,000`).  A spec for an endpoint whose real window is smaller than `400,000` must declare it, or compaction waits for the provider's rejection.  Also settable via the `--context-window N` CLI flag, applied on top of the loaded spec (works with `run://` models without a spec file). |
 
 ### Token awareness
 
@@ -74,7 +74,7 @@ Model-facing token awareness (see [Token Awareness in Coding Agents](https://www
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `token_awareness_enabled` | boolean | no | Master switch (default `true`).  When `false` none of the three injections happens. |
-| `token_awareness_budget_tokens` | integer | no | Countdown denominator declared in the system prompt.  Resolution order: explicit value → `context_window` → `compaction_trigger_tokens` (100k default) — always a true, operative number. |
+| `token_awareness_budget_tokens` | integer | no | Countdown denominator declared in the system prompt.  Resolution order: explicit value → `context_window` → `compaction_trigger_tokens` (80 % of the context window by default, `320,000` for a spec that declares neither) — always a true, operative number. |
 | `token_awareness_reminder_tokens` | integer | no | Remaining-tokens threshold that fires the checkpoint reminder (default `6144`, matching Codex's `reminder_threshold_tokens`). |
 | `token_awareness_update_every` | integer | no | Inject the countdown every Nth LLM call (default `1`). |
 

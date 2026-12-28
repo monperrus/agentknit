@@ -216,10 +216,12 @@ DEFAULT_CONTEXT_WINDOW = 400_000
 # consistent for any window.
 DEFAULT_COMPACTION_TRIGGER_SHARE = 0.80
 
-# Compaction threshold: chosen conservatively so it works across arbitrary
-# endpoints (many models still have 128K–200K context windows).  For
-# large-context models (1M+) this may trigger earlier than necessary; raise
-# it in the agent spec or via compaction_trigger_tokens=….
+# The compaction trigger of a spec that names neither a context window nor
+# a `compaction_trigger_tokens`: DEFAULT_COMPACTION_TRIGGER_SHARE of
+# DEFAULT_CONTEXT_WINDOW.  It assumes a 400,000-token window, so a spec for
+# an endpoint with a smaller one must declare its `context_window` (or the
+# trigger itself): past its real window the provider rejects the request and
+# compaction only runs on that rejection.
 DEFAULT_COMPACTION_TRIGGER_TOKENS = int(DEFAULT_CONTEXT_WINDOW
                                         * DEFAULT_COMPACTION_TRIGGER_SHARE)
 DEFAULT_COMPACTION_TARGET_TOKENS = 20_000
@@ -3297,8 +3299,9 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
       when the prompt token budget is exceeded.  Defaults to the schema's
       ``compaction_enabled`` key or ``True``.
     * ``compaction_trigger_tokens`` — prompt-token threshold that triggers a
-      compaction pass.  Defaults to the schema's ``compaction_trigger_tokens``
-      or ``100_000``.
+      compaction pass.  Defaults to the schema's ``compaction_trigger_tokens``,
+      else 80 % of the schema's ``context_window`` (``400_000`` when it names
+      none), i.e. ``320_000`` for a spec that declares neither.
     * ``compaction_target_tokens`` — ``max_tokens`` passed to the compaction
       summary call.  Defaults to the schema's ``compaction_target_tokens`` or
       ``20_000``.
@@ -7501,7 +7504,9 @@ def parse_args(argv: "list[str] | None" = None) -> argparse.Namespace:
                         "on top of the loaded spec (including the default in-memory "
                         "spec for run:// models), so face launchers can declare the "
                         "window without materializing a temp spec file. Feeds the "
-                        "token-awareness budget and context-window reminders.")
+                        "token-awareness budget and context-window reminders, and "
+                        "moves the default compaction trigger (80 percent of the "
+                        "window) when the spec names no compaction_trigger_tokens.")
     p.add_argument("--no-strict-cache-proof", action="store_true",
                    help="Disable the default fail-closed cache-proof check that "
                         "requires a nonzero cache hit on every LLM call after the first.")

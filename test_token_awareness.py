@@ -226,6 +226,37 @@ def test_budget_fallback_chain(monkeypatch) -> None:
     assert s3["token_awareness_budget_tokens"] == 50000
 
 
+def test_default_compaction_trigger_is_a_share_of_the_context_window(monkeypatch) -> None:
+    """With no `compaction_trigger_tokens` the trigger is 80 % of the window
+    the spec names, else 80 % of DEFAULT_CONTEXT_WINDOW; an explicit trigger
+    (spec or kwarg) wins over the share."""
+    _quiet(monkeypatch)
+    share = _core.DEFAULT_COMPACTION_TRIGGER_SHARE
+
+    schema = load_specification(MODEL, ENDPOINT)
+    s = _core.init_session(schema, durable=False)
+    assert s["compaction_trigger_tokens"] == int(_core.DEFAULT_CONTEXT_WINDOW * share)
+    assert s["compaction_trigger_tokens"] == _core.DEFAULT_COMPACTION_TRIGGER_TOKENS
+
+    schema2 = load_specification(MODEL, ENDPOINT)
+    schema2["context_window"] = 128000
+    s2 = _core.init_session(schema2, durable=False)
+    assert s2["compaction_trigger_tokens"] == int(128000 * share)
+    # The window itself stays the countdown's denominator.
+    assert s2["token_awareness_budget_tokens"] == 128000
+
+    schema3 = load_specification(MODEL, ENDPOINT)
+    schema3["context_window"] = 128000
+    schema3["compaction_trigger_tokens"] = 50000
+    s3 = _core.init_session(schema3, durable=False)
+    assert s3["compaction_trigger_tokens"] == 50000
+
+    schema4 = load_specification(MODEL, ENDPOINT)
+    schema4["context_window"] = 128000
+    s4 = _core.init_session(schema4, durable=False, compaction_trigger_tokens=7000)
+    assert s4["compaction_trigger_tokens"] == 7000
+
+
 def test_token_budget_event_and_usage_log(monkeypatch, tmp_path) -> None:
     """The token_budget event fires with the countdown data and the usage
     log record gains token_budget_remaining."""

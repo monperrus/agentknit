@@ -4560,7 +4560,14 @@ def _compact_once(
 _CONTEXT_LIMIT_RE = re.compile(
     r"context.?length|context.?window|token.?limit|maximum.?context|"
     r"too.?many.?tokens|prompt.?is.?too.?long|exceeds?.?(the)?.?model|"
-    r"request.?too.?large|input.?too.?long|reduce.?the.?length",
+    r"request.?too.?large|input.?too.?long|reduce.?the.?length|"
+    # A prompt size above its ceiling, as the Anthropic and GitHub Copilot
+    # launchers quote it: ``prompt is too long: 210000 tokens > 200000
+    # maximum``, ``prompt token count of 300008 exceeds the limit of 128000``.
+    # Anchored on the prompt so an output cap (``max_tokens > 128000``) or a
+    # per-request limit (tools, images) does not match.
+    r"prompt\s+tokens?\s*>\s*\d+"
+    r"|prompt\s+token\s+count\s+of\s+\d+\s+exceeds\s+the\s+limit\s+of\s+\d+",
     re.IGNORECASE,
 )
 
@@ -4619,12 +4626,15 @@ def _is_context_window_error(exc: BaseException) -> bool:
     text = str(exc)
     if status is None:
         # Subprocess/simple clients embed the status in the message, e.g.
-        # ``RuntimeError("... [HTTP 400] ...")`` or the OpenAI SDK's
-        # ``"Error code: 413 - ..."`` — recover it from the text.
-        m = re.search(r"\bHTTP\s*(\d{3})\b|\bError code:\s*(\d{3})\b", text,
-                      re.IGNORECASE)
+        # ``RuntimeError("... [HTTP 400] ...")``, the OpenAI SDK's
+        # ``"Error code: 413 - ..."`` or a launcher's ``"API error 400: ..."`` /
+        # ``"HTTP Error 400 Bad Request: ..."`` — recover it from the text.
+        m = re.search(r"\bHTTP\s*(?:Error\s*)?(\d{3})\b"
+                      r"|\bError\s+code:\s*(\d{3})\b"
+                      r"|\bAPI\s+error\s+(\d{3})\b",
+                      text, re.IGNORECASE)
         if m:
-            status = int(m.group(1) or m.group(2))
+            status = int(m.group(1) or m.group(2) or m.group(3))
     if status not in (400, 413):
         return False
     if _CONTEXT_LIMIT_RE.search(text):

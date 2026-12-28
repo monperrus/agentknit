@@ -605,6 +605,39 @@ def test_is_context_window_error_detects_sdk_and_plain_errors():
     assert not _is_context_window_error(ValueError("no status at all"))
 
 
+def test_is_context_window_error_reads_a_launcher_rejection():
+    """A run:// child prints the provider's rejection on stderr and exits 1;
+    the loop sees ``RuntimeError("Binary ... exited 1: <stderr>")``.  The
+    status and the limit are then only in the text, in each launcher's own
+    wording (all quoted from real rejections)."""
+    from agentknit._core import _is_context_window_error
+
+    def rejected(stderr: str) -> RuntimeError:
+        return RuntimeError(f"Binary '/bin/completions.py' exited 1: {stderr}")
+
+    # Anthropic via a local launcher: "API error 400: prompt is too long: ..."
+    assert _is_context_window_error(rejected(
+        "API error 400: prompt is too long: 1010065 tokens > 1000000 maximum"))
+    # Mistral through the fleet's shared transport: "HTTP Error 400 ...".
+    assert _is_context_window_error(rejected(
+        'HTTP Error 400 Bad Request: {"object":"error","message":'
+        '"Prompt 300022 > 262144 maximum context length",'
+        '"type":"invalid_request_prompt_too_long"}'))
+    # GitHub Copilot: "prompt token count of N exceeds the limit of M".
+    assert _is_context_window_error(rejected(
+        "API error 400: prompt token count of 300008 exceeds the limit of 128000"))
+    # A 400 that names a limit which is not the prompt's never matches: an
+    # output cap, a per-request cap, or a quota.
+    assert not _is_context_window_error(rejected(
+        "API error 400: max_tokens > 128000 is not supported for this model"))
+    assert not _is_context_window_error(rejected(
+        "API error 400: exceeds the limit of 5 tools per request"))
+    assert not _is_context_window_error(rejected(
+        "API error 429: prompt tokens > quota remaining"))
+    assert not _is_context_window_error(rejected(
+        "HTTP Error 401 Unauthorized: Incorrect API key"))
+
+
 def test_compact_session_shrinks_keep_on_context_overflow():
     """When the summary request itself is too large, keep shrinks and retries."""
     from agentknit import ContextWindowExceededError

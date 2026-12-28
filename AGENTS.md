@@ -17,6 +17,8 @@ Guards in place:
 * `conftest.py` sets `$HOME` to an empty per-run directory for **every** test
   (autouse). `Path.home()` and `os.path.expanduser` both honour `$HOME`, so
   this neutralises all user-level layers at once.
+  It also sets `$HOME` when it is loaded, before agentknit is imported, for the paths
+  computed at import: `LOG_BASE`, the transcript store (`test_isolated_store.py` checks it).
 * CI plants a hostile `~/.agentknit/hooks.json` and `~/.claude/CLAUDE.md`
   before running pytest, so a leak fails the build rather than hiding behind
   CI's bare home.

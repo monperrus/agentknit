@@ -6,12 +6,21 @@ test run picks those up, so the suite passes in CI (a bare home) and fails on
 a developer machine that happens to have them.  The autouse fixture below
 points ``$HOME`` at an empty per-run directory so every test sees the same,
 config-free home.
+
+Paths computed at import (``agentknit.LOG_BASE``, the transcript store) are set
+before any fixture runs, so ``$HOME`` is also moved when this file is loaded,
+which is before a test module imports agentknit. Without it the test sessions
+were written among the developer's real transcripts.
 """
 
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
 import site
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -20,6 +29,12 @@ import pytest
 # suite.  Moving $HOME would hide them from any interpreter a test spawns
 # (test_typing.py runs `python -m mypy`), so pin it back explicitly.
 _USER_BASE = site.ENABLE_USER_SITE and getattr(site, "USER_BASE", None)
+
+_IMPORT_HOME = tempfile.mkdtemp(prefix="agentknit-tests-home-")
+atexit.register(shutil.rmtree, _IMPORT_HOME, ignore_errors=True)
+os.environ["HOME"] = os.environ["USERPROFILE"] = _IMPORT_HOME
+if _USER_BASE:
+    os.environ["PYTHONUSERBASE"] = str(_USER_BASE)
 
 
 @pytest.fixture(scope="session")

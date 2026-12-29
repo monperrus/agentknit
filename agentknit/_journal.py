@@ -18,7 +18,8 @@ reconstructed to the exact point of failure:
 
 Replay semantics (:func:`replay_journal`):
 
-* messages rebuild the conversation exactly as it was;
+* messages rebuild the conversation exactly as it was, with one system prompt:
+  the ones journaled by later opens of the session are left out;
 * a ``tool_start`` with no matching ``tool_end`` means the process died
   while (or before) the tool ran — its side effects are *unknown*, and the
   recovery path must tell the model to verify state instead of re-running;
@@ -226,6 +227,16 @@ class SessionJournal:
                      "messages": list(messages)})
 
 
+def _reopens(msg: Msg, history: list[Msg]) -> bool:
+    """Whether *msg* is the system prompt of a later open of the same session.
+
+    Every open journals its system prompt; the conversation keeps its first one.
+    A system message with ``tools`` reveals deferred tools: it is part of the history.
+    """
+    return (msg.get("role") == "system" and "tools" not in msg
+            and bool(history) and history[0].get("role") == "system")
+
+
 def replay_journal(path: str | Path) -> JournalState:
     """Reconstruct session state from a journal file.
 
@@ -265,7 +276,7 @@ def replay_journal(path: str | Path) -> JournalState:
             state.entries_replayed += 1
             if rtype == "message":
                 msg = rec.get("msg")
-                if isinstance(msg, dict):
+                if isinstance(msg, dict) and not _reopens(msg, state.messages):
                     state.messages.append(dict(msg))
             elif rtype == "reset_messages":
                 msgs = rec.get("messages")

@@ -345,3 +345,44 @@ def test_handle_tool_call_unknown_tool_hides_dispatch_only_legacy_alias(tmp_path
 
     assert "Available tools: 'exec_shell'" in result
     assert "execute_shell_command" not in result
+
+
+# ── the system prompt of a reopened session ───────────────────────────────────
+
+def test_each_resume_keeps_one_system_prompt(tmp_path, monkeypatch):
+    """Every open of a session_dir journals the system prompt; the history must still have one."""
+    monkeypatch.setattr(core, "LOG_BASE", tmp_path)
+    schema = _schema(tmp_path)
+    session = init_session(schema, session_dir=tmp_path / "one")
+    sid, prompt = session["session_id"], session["messages"][0]["content"]
+    for i in range(3):
+        session["_journal"].message({"role": "user", "content": f"q{i}"})
+        session["_journal"].message({"role": "assistant", "content": f"a{i}"})
+        session["_journal"].close()
+        session = init_session(schema, resumed_from=sid, session_dir=tmp_path / "one")
+    session["_journal"].close()
+
+    assert [m["role"] for m in session["messages"]] == ["system"] + ["user", "assistant"] * 3
+    assert session["messages"][0]["content"] == prompt
+
+
+def test_resume_keeps_the_system_messages_that_reveal_tools(tmp_path):
+    journal = SessionJournal(tmp_path / "s_journal.jsonl")
+    reveal = {"role": "system", "tools": [{"type": "function", "function": {"name": "later"}}]}
+    for msg in ({"role": "system", "content": "first"}, {"role": "user", "content": "q"}, reveal,
+                {"role": "system", "content": "reopened"}):
+        journal.message(msg)
+    journal.close()
+
+    messages = replay_journal(tmp_path / "s_journal.jsonl").messages
+    assert [m.get("content") for m in messages] == ["first", "q", None]
+    assert messages[2]["tools"] == reveal["tools"]
+
+
+def test_system_prompt_after_an_emptying_reset_is_kept(tmp_path):
+    journal = SessionJournal(tmp_path / "s_journal.jsonl")
+    journal.message({"role": "system", "content": "first"})
+    journal.reset_messages([], reason="clear")
+    journal.message({"role": "system", "content": "reopened"})
+    journal.close()
+    assert [m["content"] for m in replay_journal(tmp_path / "s_journal.jsonl").messages] == ["reopened"]

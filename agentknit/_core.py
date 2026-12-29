@@ -3991,6 +3991,7 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
         if _ss_ctx in _pending:
             _pending.remove(_ss_ctx)
     if resumed_from:
+        new_prompt = session["messages"][0]
         flatten_resume = bool(behaviour.get("resume_rejects_stale_tool_call_ids"))
         if session_dir is not None:
             custom_snapshot = _snapshot_path(model, resumed_from, session_dir)
@@ -4047,8 +4048,14 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
             # optionally flatten stale tool-call IDs) so the recovered
             # history is API-safe, then layer the pending-tool recovery
             # note on top.
-            session["messages"] = _normalise_for_resume(
+            recovered = _normalise_for_resume(
                 journal_state.messages, flatten=flatten_resume)
+            # Only a session_dir journal holds the system prompt.  Otherwise
+            # keep the snapshot's, or the one just built.
+            if recovered[:1] and recovered[0].get("role") != "system":
+                recovered[:0] = [m for m in session["messages"][:1]
+                                 if m.get("role") == "system"]
+            session["messages"] = recovered
             _log(session, {"type": "journal_recovered", "resumed_from": resumed_from,
                            "entries_replayed": journal_state.entries_replayed,
                            "messages_loaded": len(journal_state.messages),
@@ -4107,6 +4114,9 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
                         ),
                         "ts": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
                     })
+        # Snapshots saved after a resume that dropped the system prompt lack it.
+        if not session["messages"] or session["messages"][0].get("role") != "system":
+            session["messages"].insert(0, new_prompt)
     if _ss_ctx and _ss_ctx not in str(session["messages"][0].get("content", "")):
         # Resumed: the snapshot's system message replaced the one carrying the
         # SessionStart context, so it rides on the next prompt instead.

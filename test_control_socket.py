@@ -361,12 +361,13 @@ def test_stop_does_not_run_a_turn_or_queue_a_message(tmp_path) -> None:
     assert _status(session["control_socket_path"])["pending"] == 0
 
 
-def _repl_in_thread(monkeypatch, tmp_path, typed: str, reply: str = "ok"):
+def _repl_in_thread(monkeypatch, tmp_path, typed: str, reply: str = "ok",
+                    client: RecordingOpenAI | None = None):
     """Run a REPL with the control socket on, in a thread; return (thread, buf, client, socket path)."""
     _stub_completions(monkeypatch)
     _type_lines(monkeypatch, typed)
     monkeypatch.setattr(_core, "REPL_WAKE_POLL_S", 0.01)
-    client = RecordingOpenAI(reply=reply)
+    client = client or RecordingOpenAI(reply=reply)
     session_dir = tmp_path / "sess"
     buf = io.StringIO()
 
@@ -406,9 +407,26 @@ def test_stop_wakes_the_idle_prompt_and_exits_the_repl(tmp_path, monkeypatch) ->
 def test_stop_while_a_turn_is_running_ends_the_repl_after_it(tmp_path, monkeypatch) -> None:
     """`stop` during a turn does not interrupt it: the loop exits once the
     turn is over, and the turn's reply is kept."""
-    thread, buf, client, path = _repl_in_thread(monkeypatch, tmp_path, typed="hi\n")
-    assert control_request(path, {"cmd": "stop"}) == {"ok": True}
-    thread.join(timeout=10)
+    # The model call stays open until the stop is acknowledged.  A stop sent
+    # as soon as the socket exists can come before the typed line is read,
+    # and then no turn runs.
+    started, answer = threading.Event(), threading.Event()
+
+    class HeldOpenAI(RecordingOpenAI):
+        def _complete(self, model, messages, **kwargs):
+            started.set()
+            assert answer.wait(timeout=30)
+            return super()._complete(model, messages, **kwargs)
+
+    thread, buf, client, path = _repl_in_thread(
+        monkeypatch, tmp_path, typed="hi\n", client=HeldOpenAI())
+    try:
+        assert started.wait(timeout=30), "the typed turn never started"
+        assert control_request(path, {"cmd": "stop"}) == {"ok": True}
+        assert _status(path)["busy"] is True, "stop interrupted the turn"
+    finally:
+        answer.set()
+    thread.join(timeout=30)
     assert not thread.is_alive(), "REPL did not exit after the turn"
     assert len(client.requests) == 1, "the typed turn must still run"
     assert not path.exists(), "socket file left behind"

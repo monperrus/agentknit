@@ -386,3 +386,55 @@ def test_system_prompt_after_an_emptying_reset_is_kept(tmp_path):
     journal.message({"role": "system", "content": "reopened"})
     journal.close()
     assert [m["content"] for m in replay_journal(tmp_path / "s_journal.jsonl").messages] == ["reopened"]
+
+
+# ── an ordinary session, whose journal has no system prompt ───────────────────
+
+def _one_turn(session: dict, number: int) -> None:
+    for msg in ({"role": "user", "content": f"q{number}"},
+                {"role": "assistant", "content": f"a{number}"}):
+        session["messages"].append(msg)
+        session["_journal"].message(msg)
+
+
+def _roles(session: dict) -> list[str]:
+    return [m["role"] for m in session["messages"]]
+
+
+def test_resume_from_the_journal_alone_has_a_system_prompt(tmp_path, monkeypatch):
+    """No snapshot was written (a crash, or an embedder): the prompt is made anew."""
+    monkeypatch.setattr(core, "LOG_BASE", tmp_path)
+    schema = _schema(tmp_path)
+    session = init_session(schema)
+    prompt = session["messages"][0]
+    for number in range(3):
+        _one_turn(session, number)
+        session = init_session(schema, resumed_from=session["session_id"])
+        assert _roles(session) == ["system"] + ["user", "assistant"] * (number + 1)
+        assert session["messages"][0]["content"].startswith(prompt["content"][:60])
+
+
+def test_resume_keeps_the_system_prompt_of_the_snapshot(tmp_path, monkeypatch):
+    """The original prompt, not a new one: the provider's prefix cache depends on it."""
+    monkeypatch.setattr(core, "LOG_BASE", tmp_path)
+    schema = _schema(tmp_path)
+    session = init_session(schema)
+    session["messages"][0]["content"] = "the original prompt"
+    _one_turn(session, 0)
+    core._save_messages_snapshot(session)
+    _one_turn(session, 1)  # not in the snapshot
+
+    session = init_session(schema, resumed_from=session["session_id"])
+    assert _roles(session) == ["system"] + ["user", "assistant"] * 2
+    assert session["messages"][0]["content"] == "the original prompt"
+
+
+def test_resume_repairs_a_snapshot_that_lost_its_system_prompt(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "LOG_BASE", tmp_path)
+    schema = _schema(tmp_path)
+    session = init_session(schema, durable=False)
+    session["messages"] = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+    core._save_messages_snapshot(session)
+
+    session = init_session(schema, durable=False, resumed_from=session["session_id"])
+    assert _roles(session) == ["system", "user", "assistant"]

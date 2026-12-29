@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from agentknit._journal import (
     JournalState,
     KnownToolResult,
@@ -160,3 +162,42 @@ def test_replay_unbalanced_turn_start_marks_mid_turn(tmp_path):
 def test_new_call_id_unique():
     ids = {new_call_id() for _ in range(100)}
     assert len(ids) == 100
+
+
+# ── which records force the disk ──────────────────────────────────────────────
+
+def _count_syncs(monkeypatch) -> list[int]:
+    synced: list[int] = []
+    monkeypatch.setattr("agentknit._journal.os.fsync", synced.append)
+    return synced
+
+
+@pytest.mark.parametrize("record", [
+    {"type": "model_response_frame", "frame": {"kind": "sse", "line": "data: x"}},
+    {"type": "event", "event_type": "content_delta", "data": {"text": "x"}},
+    {"type": "event", "event_type": "reasoning_delta", "data": {"text": "x"}},
+])
+def test_a_fragment_is_written_at_once_but_not_synced(tmp_path, monkeypatch, record):
+    """A killed process loses no fragment: another reader sees it before append returns."""
+    journal = SessionJournal(tmp_path / "s_journal.jsonl")
+    synced = _count_syncs(monkeypatch)
+    journal.append(record)
+    assert synced == []
+    assert json.loads(journal.path.read_text())["type"] == record["type"]
+
+
+@pytest.mark.parametrize("record", [
+    {"type": "message", "msg": {"role": "user", "content": "q"}},
+    {"type": "tool_start", "call_id": "c", "name": "t", "args": {}},
+    {"type": "tool_end", "call_id": "c", "result": "r"},
+    {"type": "model_request", "request": {}},
+    {"type": "model_response", "response": {}},
+    {"type": "event", "event_type": "tool_result", "data": {}},
+    {"type": "event", "event_type": "content_stream_end", "data": {}},
+    {"type": "a_type_added_later"},
+])
+def test_every_other_record_is_synced(tmp_path, monkeypatch, record):
+    journal = SessionJournal(tmp_path / "s_journal.jsonl")
+    synced = _count_syncs(monkeypatch)
+    journal.append(record)
+    assert len(synced) == 1

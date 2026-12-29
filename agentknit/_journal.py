@@ -27,7 +27,8 @@ Replay semantics (:func:`replay_journal`):
   result is known — the result is re-injected so the tool is not re-run.
 
 A torn tail line (crash mid-write) is ignored: it cannot be part of a
-completed record because every record is a single fsync'd line.
+completed record because every record is a single line, fsync'd before the
+session goes on.  Only the fragments of a streaming reply are not fsync'd.
 """
 
 from __future__ import annotations
@@ -56,6 +57,16 @@ class DurableSink(Protocol):
     """
 
     def append(self, record: dict[str, Any]) -> None: ...
+
+
+def _is_fragment(record: dict[str, Any]) -> bool:
+    """Whether *record* is one piece of a reply that is still streaming.
+
+    The whole reply is recorded, and synced, when it ends; recovery never reads its pieces.
+    """
+    return (record.get("type") == "model_response_frame"
+            or (record.get("type") == "event"
+                and str(record.get("event_type")).endswith("_delta")))
 
 
 def new_call_id() -> str:
@@ -101,7 +112,7 @@ class JournalState:
 
 
 class SessionJournal:
-    """Append-only, fsync-per-record write-ahead journal for one session."""
+    """Append-only write-ahead journal for one session, fsync'd at every record but fragments."""
 
     def __init__(self, path: str | Path, *, exclusive: bool = False) -> None:
         self.path = Path(path)
@@ -185,7 +196,12 @@ class SessionJournal:
         return n
 
     def append(self, record: dict[str, Any]) -> None:
-        """Append one record with a sequence number and timestamp, fsync'd."""
+        """Append one record with a sequence number and timestamp, fsync'd.
+
+        A fragment of a streaming reply is only written, not fsync'd: a reply has
+        hundreds, and a sync can take 300 ms on a spinning disk.  A killed process
+        still loses none; a power cut can lose those since the last synced record.
+        """
         # Hold the lock across both the seq assignment and the write:
         # concurrent tool workers may append from threads.
         with self._append_lock:
@@ -198,7 +214,8 @@ class SessionJournal:
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 f.flush()
-                os.fsync(f.fileno())
+                if not _is_fragment(record):
+                    os.fsync(f.fileno())
 
     # ── record builders ───────────────────────────────────────────────────
 

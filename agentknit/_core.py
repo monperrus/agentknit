@@ -3387,7 +3387,7 @@ def init_session(schema: "dict[str, Any]", non_interactive: bool = False,
 
     ``durable`` — enable durable recovery (default ``True``).  Every message
     append, tool call and tool result inside a turn is written to an
-    append-only, fsync-per-record journal
+    append-only, fsync'd journal
     (``<session_id>_journal.jsonl``) *as it happens*, so a crashed session
     can be recovered to the exact point of failure: completed tool results
     are re-injected instead of re-run, and in-flight tool calls whose

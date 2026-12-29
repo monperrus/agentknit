@@ -819,7 +819,7 @@ mid-turn loses the whole turn from the transcript, including tool calls whose
 side effects (file writes, shell commands, deploys) already happened. Resuming
 from the snapshot then makes the model blindly re-run those tools.
 
-By default (`durable=True`) agentknit keeps an append-only, fsync-per-record
+By default (`durable=True`) agentknit keeps an append-only, fsync'd
 write-ahead journal next to the snapshot:
 
 ```
@@ -864,7 +864,10 @@ Pass `session_dir` to keep one session's journal, snapshot, and event log in
 an explicit folder. This enables complete lifecycle capture: initial prompts,
 messages, model requests and responses, streaming frames, tool boundaries, and
 runtime events are committed before they are sent to a model, tool, renderer,
-or subscriber.
+or subscriber. Every record is fsync'd, except the fragments of a streaming
+reply (`model_response_frame`, and `event` records of `*_delta` events): those
+are written at once, so a killed process loses none, but a power cut can lose the
+ones since the last fsync'd record. The whole reply is fsync'd when it ends.
 
 ```python
 from agentknit import run_task
@@ -873,8 +876,8 @@ result = run_task(schema, task, session_dir="/srv/agent-sessions/job-42")
 ```
 
 `durable_sink` accepts an object with a synchronous `append(record)` method.
-It receives the same ordered records after the built-in filesystem journal has
-been fsync'd and before downstream consumers run. Raising from `append` stops
+It receives the same ordered records, fragments included, after the built-in
+filesystem journal has written them and before downstream consumers run. Raising from `append` stops
 the producing operation, so queueing a background write does not satisfy the
 contract.
 

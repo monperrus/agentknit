@@ -923,7 +923,7 @@ send_control_message(socket_path, "status?", sender={"type": "peer", "name": "a1
 {"cmd": "cancel", "id": 1}                 -> {"ok": true, "id": 1, "cancelled": true}
 {"cmd": "result", "id": 1}                 -> {"ok": true, "id": 1, "state": "done", "error": null}
 {"cmd": "result", "id": 2}                 -> {"ok": true, "id": 2, "state": "failed", "error": "API error: ..."}
-{"cmd": "stop"}                            -> {"ok": true}; the interactive REPL then exits as `exit` does
+{"cmd": "stop"}                            -> {"ok": true}; the interactive REPL or `agentknit-tui` then exits as `exit` does
 ```
 
 `done` means the turn ended without error. A turn the engine stops itself

@@ -207,7 +207,11 @@ def _resolve_source(source: dict[str, Any]) -> str | None:
         p = Path(str(source["path"])).expanduser()
         if not p.exists():
             return None
-        val = _json_field(json.loads(p.read_text()), str(source["field"]))
+        try:
+            text = p.read_text()
+        except OSError as e:  # a sandbox can show a file and refuse to open it
+            raise RuntimeError(f"{p}: {e.strerror or e}") from e
+        val = _json_field(json.loads(text), str(source["field"]))
         return val if isinstance(val, str) and val else None
     if kind == "command":
         return _run_key_command(str(source["command"]))

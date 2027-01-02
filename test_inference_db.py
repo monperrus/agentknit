@@ -267,3 +267,25 @@ def test_failing_command_reports_reason() -> None:
     entry = {"id": "f", "key": [{"source": "command", "command": "echo nope >&2; exit 3"}]}
     with pytest.raises(AuthenticationError, match="exit 3: nope"):
         inference_db.resolve_key(entry)
+
+
+def test_unreadable_key_file_falls_through_to_the_next_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sandbox shows the file but refuses to open it: the next source still counts."""
+    creds = tmp_path / "creds.json"
+    creds.write_text("{}")
+    real = Path.read_text
+
+    def refuse(self: Path, *args: object, **kwargs: object) -> str:
+        if self == creds:
+            raise PermissionError(13, "Permission denied")
+        return real(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", refuse)
+    file_source = {"source": "file", "path": str(creds), "field": "token"}
+    monkeypatch.setenv("AGENTKNIT_TEST_NEXT_KEY", "from-env")
+    entry = {"id": "x", "key": [file_source, {"source": "env", "var": "AGENTKNIT_TEST_NEXT_KEY"}]}
+    assert inference_db.resolve_key(entry) == "from-env"
+    with pytest.raises(AuthenticationError, match="Permission denied"):
+        inference_db.resolve_key({"id": "x", "key": [file_source]})
